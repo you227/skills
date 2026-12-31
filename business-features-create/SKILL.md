@@ -56,7 +56,7 @@ disable-model-invocation: true
 
 严格遵循 `references/manifest-and-docs.md` 的模板、篇幅、可选章节和证据要求：只写业务规则、关键约束和定位线索，不粘贴大段源码；每条非显而易见规则附当前仓库相对 Markdown 链接和符号，不写行号；目标篇幅保持精炼（README 约 40～140 行，大域 README 约 40～110 行，子文档约 30～140 行，超过约 140 行考虑拆分）。
 
-按 `references/manifest-and-docs.md` 写 `.agent/manifest.yaml`：`baseline` 填当前 git `HEAD`，非 git 仓库省略；运行架构专题使用普通 feature 结构登记，可按需填写 `when_to_read`、`keywords`。
+按 `references/manifest-and-docs.md` 写 `.agent/manifest.yaml`：manifest 保持轻量路由，`code` 以目录/核心入口为主（建议每域 2～5 项），详细文件与符号定位放文档 `代码导航` 和规则依据中；`baseline` 填当前 git `HEAD`，非 git 仓库省略；运行架构专题使用普通 feature 结构登记，可按需填写 `when_to_read`、`keywords`。
 
 ### 3. 维护 AGENTS.md
 

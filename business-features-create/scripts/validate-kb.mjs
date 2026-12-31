@@ -39,6 +39,8 @@ const IGNORED_DIRS = new Set(["node_modules", "target", "dist", "build", ".git",
 const MIN_README_LINES = 40;
 const MIN_SUBDOC_LINES = 30;
 const MAX_DOC_LINES = 140;
+const MAX_MANIFEST_WARN_BYTES = 32 * 1024;
+const MAX_FEATURE_CODE_WARN_ITEMS = 12;
 
 const errors = [];
 const warnings = [];
@@ -669,6 +671,13 @@ if (!fs.existsSync(manifestAbs)) {
 let manifest;
 try {
   const rawManifest = fs.readFileSync(manifestAbs, "utf8");
+  const manifestBytes = Buffer.byteLength(rawManifest, "utf8");
+  if (manifestBytes > MAX_MANIFEST_WARN_BYTES) {
+    warn(
+      "manifest",
+      `manifest.yaml 体积较大（${Math.round(manifestBytes / 1024)}KB），建议将 code 精简为目录/核心入口，详细文件定位放文档代码导航`
+    );
+  }
   manifest = parseYaml(rawManifest);
 } catch (error) {
   fail("manifest", `YAML 解析失败: ${error.message}`);
@@ -960,6 +969,12 @@ for (const featureId of featureIds) {
       }
       codePaths.push(normalized);
     });
+    if (codePaths.length > MAX_FEATURE_CODE_WARN_ITEMS) {
+      warn(
+        category,
+        `code 条目较多（${codePaths.length} 项），manifest 只保留核心目录/入口，详细文件定位放文档代码导航`
+      );
+    }
   }
 
   // related
