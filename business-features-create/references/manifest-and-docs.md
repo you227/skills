@@ -4,96 +4,83 @@
 
 ## 目录结构
 
-单工程仓库：
-
 ```text
-.agent/
-├── manifest.yaml
-└── features/
-    └── <feature-id>/
-        ├── README.md
-        └── <可选子文档>.md
+.agents/{manifest.yaml, verification.yaml}
+.agents/features/<feature-id>/{README.md, <可选子文档>.md}   # 多工程为 <project-dir>/<feature-id>/...
 ```
 
-多工程仓库在 `features/` 下按工程目录分组，manifest 必须声明 `projects`，feature key 为 `<project-dir>/<feature-id>` 并填写 `project` 字段：
+- 仓库只保留根目录一份 `.agents/`，子工程或其它目录出现 `.agents/manifest.yaml` 视为重复知识库须合并或删除。`manifest.yaml` 是路由元数据；`verification.yaml` 只存 `code`/`baseline`/`baseline_branch`/`verified`，由脚本读取，不参与日常阅读。
+- 扫描根下全部工程（根取 git 顶层，按 `pom.xml`/`package.json`/`pyproject.toml`/`go.mod` 等识别）；多工程 key 为 `<project-dir>/<feature-id>`（feature 内不写 `project`），`projects` 每项须真实存在且有非空 `title`。单工程 id 为 `^[a-z0-9]+(?:-[a-z0-9]+)*$`；两份文件 feature key 集合必须一致。
+- 路径统一正斜杠 `/`，`code` 相对仓库根；文档内链接按文档自身位置计算相对路径。
 
-```text
-.agent/
-├── manifest.yaml
-└── features/
-    ├── <project-dir>/
-    │   └── <feature-id>/
-    │       ├── README.md
-    │       └── <可选子文档>.md
-    └── <other-project-dir>/
-        └── <feature-id>/
-            └── README.md
-```
+### 文档目录约定
 
-- 只创建 `manifest.yaml` 和 `features/`；整个仓库只能在根目录保留一份 `.agent/`，子工程或其它目录出现 `.agent/manifest.yaml` 视为重复知识库，必须合并或删除。
-- 必须扫描仓库根目录下的全部工程，不能只扫描当前子目录；仓库根优先取 git 顶层目录，工程根可通过 `pom.xml`、`package.json`、`pyproject.toml`、`go.mod` 等标记识别。
-- 单工程使用未限定 feature id（`^[a-z0-9]+(?:-[a-z0-9]+)*$`）；多工程 feature key 必须是 `<project>/<feature-id>`，`projects` 中每个工程目录必须存在且有非空 `title`。
-- `features/` 下每个 `.md` 都必须登记在 manifest 的 `docs` 中，且只能登记到所属工程下以 feature id 命名的目录；每个 feature 必须有 `README.md`；大域 README 用 `## 子文档` 表格链接全部子文档并在 `docs` 登记。
-- 路径使用正斜杠 `/`，`code` 和 `docs` 全部相对仓库根；文档内链接按文档自身位置计算相对路径。
+- 文档目录由 feature key 直接映射：多工程 `.agents/features/<project>/<feature-id>/`，单工程 `.agents/features/<feature-id>/`；入口 `README.md`。只允许直接子级 `.md`（不支持嵌套子目录，非 `.md` 忽略），每个 `.md` 必须归属已声明业务域，游离文档报错。
+- 有子文档时 README 必须含 `## 子文档` Markdown 表格；校验按目录扫描并双向检查：目录内每个子文档都被表格链接，表格内本地 Markdown 链接只能指向本域子文档。
+- 新增/删除子文档只增删文件并更新 README 表格，无需改 manifest；新增业务域须用户确认后在 `manifest.yaml` 与 `verification.yaml` 注册 feature 并创建目录和 README。
 
 ## manifest.yaml
 
-多工程示例：
+多工程示例（`related` 等列表可多行或行内写；单工程省略 `projects`，key 直接写 feature id）：
 
 ```yaml
 version: 1
 language: zh-CN
-
 projects:
   app:
     title: 主应用
-
 features:
   app/scene-strategy:
-    project: app
     title: 场景与策略
     summary: 用户创建、编辑和管理自动化场景策略。
     when_to_read: 修改场景创建、编辑、执行流程前先读。
     keywords: [场景, 策略, 定时]
-    docs:
-      - .agent/features/app/scene-strategy/README.md
-    code:
-      - app/src/router/scene.ts
-      - app/src/views/scene/
-    related:
-      - app/device-control
-    baseline: ff8f507
+    related: [app/device-control]
 ```
-
-单工程省略 `projects` 与 `project`，feature key 直接写 feature id，文档路径为 `.agent/features/<feature-id>/`。
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `version` / `language` | 是/否 | `version` 固定为 `1`；`language` 默认 `zh-CN`。 |
-| `projects` | 多工程必填 | 工程映射，键为仓库根下真实存在的工程目录名，不能含 `/` 或 `..`，值为含非空 `title` 的映射；省略表示单工程布局。 |
-| `features` | 是 | 业务域映射；单工程键为 feature id，多工程键为 `<project>/<feature-id>`。 |
-| `project` | 多工程必填 | 与 feature key 前缀一致；单工程省略。 |
+| `version` / `language` | 是/否 | `version` 固定 `1`；`language` 默认 `zh-CN`。 |
+| `projects` | 多工程必填 | 工程目录名到 `{title}` 映射；目录须真实存在，省略表示单工程。 |
+| `features` | 是 | 业务域映射；单工程键为 feature id，多工程为 `<project>/<feature-id>`。 |
 | `title` / `summary` | 是 | 中文业务名和一句话范围，非空。 |
-| `docs` | 是 | 该业务域全部文档的仓库相对路径，至少包含 README，且位于规范目录下。 |
-| `code` | 是 | 当前仓库真实存在的文件或目录，至少一项；不接受通配符、绝对路径或 `..`；不要无差别塞入整个仓库或公共基础设施。manifest 只做路由与影响检测范围：优先 2～5 项核心目录/入口文件，详细文件与符号放文档 `代码导航`，不要把每个相关文件逐条登记。 |
-| `related` | 否 | 其他 feature id 列表；多工程写 `<project>/<feature-id>`，同工程可简写 `<feature-id>`；不能包含自身；运行架构专题列出的业务域应反向关联该专题。 |
-| `when_to_read` | 否 | 后续 agent 的阅读提示，说明什么任务或改动前应读该域/专题。 |
-| `keywords` | 否 | 任务路由关键词列表，例如 `[启动, 线程池, 内存库]`。 |
-| `baseline` | 否 | 上次核对的 git 提交；git 仓库初始化时写当前 `HEAD`，非 git 仓库省略。 |
-| `verified` | 否 | 由 `validate-kb.mjs --mark-verified` 写入的 code 范围快照（`sha256:<64位十六进制>`），不要手改。 |
+| `related` | 否 | 其他 feature id 列表（多工程写全名、同工程可简写）；不能含自身；专题列出的业务域应反向关联专题。 |
+| `when_to_read` | 否 | 阅读提示：什么任务或改动前读该域/专题。 |
+| `keywords` | 否 | 任务路由关键词，如 `[启动, 线程池, 内存库]`。 |
 
-### manifest 体积控制
+`manifest.yaml` 不能包含 `code`、`baseline`、`baseline_branch`、`verified`、`docs`、`project`：前四个写入 `verification.yaml`，文档集合由 feature key 目录约定派生，工程由 key 前缀决定；校验拒绝这些字段回流。
 
-manifest 是每个会话先读的路由入口，必须保持轻量、可快速定位，而不是复制文档细目：
+体积控制：只留路由元数据，不写实现细节或规则正文；超过约 24KB 警告。
 
-- `code` 优先写目录（如 `src/main/java/.../scene`）和 1～3 个最关键入口文件，建议每域 2～5 项；详细页面/类/方法定位和证据链接写到文档的 `代码导航` 与规则依据中。
-- 共享文件确实承载该业务规则、或需要影响检测命中时才登记；不要把公共基础设施或同一目录下所有文件逐条展开。
-- `summary` 一句话说清范围，`when_to_read` 说明何时读，`keywords` 只放任务路由词；不写实现细节、不复制多条规则。
-- `related` 只保留直接关联的业务域；`docs` 必须完整登记文档，这是校验硬要求，不要为了省行数省略。
+## verification.yaml
+
+只保存影响检测与同步快照状态，不参与普通会话阅读：
+
+```yaml
+version: 1
+
+features:
+  app/scene-strategy:
+    code:
+      - app/src/router/scene.ts
+      - app/src/views/scene/
+    baseline: ff8f507
+    baseline_branch: main
+    verified: sha256:...
+```
+
+| 字段 | 必填 | 说明 |
+|---|---|---|
+| `version` | 是 | 固定 `1`。 |
+| `features` | 是 | 业务域状态映射；key 与 manifest 的 `features` 完全一致。 |
+| `code` | 是 | 真实存在的文件或目录，至少一项；无通配符/绝对路径/`..`。影响检测与快照的归属范围：优先目录/核心入口，建议每域 2～5 项，共享专题可精确到子目录/文件；避免 `web/`、`data/`、`manage/src/` 等共享父目录导致误触发；详细文件/符号放文档 `代码导航`。 |
+| `baseline` | 否 | 上次核对的 git 提交；初始化写当前 `HEAD`，非 git 省略。 |
+| `baseline_branch` | 否 | `baseline` 对应分支名；由 `--mark-verified` 写入，与当前分支不一致时告警；非 git 省略。 |
+| `verified` | 否 | `--mark-verified` 写入的 `code` 范围快照（`sha256:<64位十六进制>`），不要手改。 |
 
 ## 文档模板
 
-文档分三种角色：单文档 README、大域 README（带子文档）、子文档。二级标题必须与规范一致；`角色与权限`、`业务对象与状态`、`接口与数据契约` 为可选章节，当前仓库不涉及或无可证明内容时直接省略，不要写“无”或空泛段落。
+分单文档 README、大域 README（带子文档）、子文档；二级标题须与规范一致。`角色与权限`、`业务对象与状态`、`接口与数据契约` 可选，不适用直接省略（不写“无”或空泛段落）；`待确认 / 当前目录代码未体现` 必备，无内容写 `- 无`。
 
 ### 单文档 README
 
@@ -133,24 +120,16 @@ manifest 是每个会话先读的路由入口，必须保持轻量、可快速�
 
 ## 待确认 / 当前目录代码未体现
 
-- **产品/交互**：……
-- **跨工程/服务端**：……
-- **历史遗留**：……
+- **产品/交互**：<待确认问题>（`相关符号或路径`）
 ```
 
-可选章节（确实存在规则时才保留）：`## 角色与权限`、`## 业务对象与状态`、`## 接口与数据契约`，示例：
+待确认按实际适用情况选用 `产品/交互`、`跨工程/服务端`、`历史遗留` 前缀，不必凑齐三类；每条必须带反引号符号/路径锚点；无待确认项时只写 `- 无`。
 
-```markdown
-## 接口与数据契约
+可选章节（确实存在规则时才保留）：`## 角色与权限`、`## 业务对象与状态`、`## 接口与数据契约`（只写当前仓库负责的一侧，可用“场景 | 接口入口 | 关键入参/返回 | 当前处理”表格，入口带链接和符号）。
 
-| 场景 | 当前仓库接口入口 | 关键入参/返回字段 | 当前仓库处理 |
-|---|---|---|---|
-| …… | [file](../../../src/xxx.ts)（`fn`） | …… | …… |
-```
+### 大域 README 与子文档
 
-### 大域 README
-
-在单文档 README 基础上增加 `## 子文档` 表格，`## 业务规则` 不要求独立章节，核心流程可只写总览并指向子文档；`## 子文档` 必须是 Markdown 表格并链接 manifest 登记的全部子文档：
+大域 README 在单文档基础上增加 `## 子文档` 表格，`## 业务规则` 不要求独立章节，核心流程可只写总览并指向子文档：
 
 ```markdown
 ## 子文档
@@ -160,88 +139,53 @@ manifest 是每个会话先读的路由入口，必须保持轻量、可快速�
 | [专题名](xxx.md) | 覆盖哪条链路 | 入口 → 保存对象 | 何时需要阅读 |
 ```
 
-### 子文档
+每个子文档聚焦可独立阅读的业务专题或处理链路；必备章节：`核心流程`、`业务规则`、`代码导航`、`边界与易错点`、`待确认 / 当前目录代码未体现`；可选章节同 README。
 
-每个子文档聚焦一个可独立阅读的业务专题或处理链路。必备章节：`核心流程`、`业务规则`、`代码导航`、`边界与易错点`、`待确认 / 当前目录代码未体现`；可选章节：`角色与权限`、`业务对象与状态`、`接口与数据契约`（可放在核心流程前或有规则时保留）。
-
-### 写作与深度要求
-
-- **按仓库形态写**：前端写操作、页面状态、校验和提示；后端写入参校验、领域处理、事务/存储、远程调用、幂等重试和返回语义；全栈写端到端链路；共享库写公共契约、取值约束和消费方。不硬套其他形态结构。
-- **核心流程**：编号步骤写清入口 → 关键步骤 → 结果/异常/后续走向。
-- **开头速查**：定位引用 `> ...` 可补充“何时读 / 关键词”，关键约束尽量靠前，方便只读少量内容判断是否相关。
-- **业务规则**：一条规则一个“条件 → 结果；例外/提示”，按三级标题分组，不写长段落或粘贴源码。
-- **可选章节**：`角色与权限` 写实际鉴权/角色/租户/任务触发限制；`业务对象与状态` 写对象、字段/枚举、状态流转和关键参数编号；`接口与数据契约` 只写当前仓库负责的一侧，不推断另一侧实现；没有对应内容直接省略。
-- **代码导航**：Markdown 表格覆盖实际入口、页面/组件/服务、状态/存储、任务/MQ、接口与必要配置，至少一个仓库内链接，不只列一两个文件。
-- **边界与易错点**：写当前仓库能证明的坑，如隐藏入口、重复路由、平台差异、刷新标记、事务边界、幂等、重试、消息顺序、缓存一致性、软删除、时区、并发、权限校验等。
-- **待确认**：统一用 `产品/交互`、`跨工程/服务端`、`历史遗留` 三类前缀；无法证明的内容只写这里，不写进规则正文。
-- **篇幅**：信息密度优先，不靠模板段落凑行数；README 约 40～140 行，大域 README 约 40～110 行，子文档约 30～140 行，超过约 140 行考虑拆分（校验对 README <40 行、子文档 <30 行、任意文档 >140 行给警告）。
-- 每个文档的 H1、定位引用和必备章节不能为空；已保留的可选章节也不能为空。
-
-### 子文档拆分与确认包
-
-判断标准见 `discovery-patterns.md` 第 5 节：综合入口链路连续性、业务对象/状态/规则相似度、保存对象与提交链路、独立程度和体量，不按入口、页面或主题词硬拆。首次生成时确认包为每个大域附 `子文档 | 覆盖的用户旅程 | 入口 → 下一步 → 保存对象 | 为什么不与其他专题合并` 表；小域标“单文档”。用户确认边界后才写文件；生成或更新中调整边界先重新给拆分表等待确认。业务域/文档较多时可按工程或核心域分批确认与生成：每批只写入并登记已确认批次，未确认批次不写入 manifest，汇报列出未覆盖业务域，下一批继续前重新做结构巡检。
+**写作要求**：
+- **按仓库形态写**：前端写操作、页面状态、校验与提示；后端写入参校验、领域处理、事务/存储、远程调用、幂等与返回语义；全栈写端到端链路；共享库写公共契约和消费方。
+- **业务规则**：一条规则一个“条件 → 结果；例外/提示”，按三级标题分组，不写长段落或粘贴源码；关键约束靠前。
+- **可选章节**：`角色与权限` 写鉴权/角色/租户/触发限制；`业务对象与状态` 写对象、字段/枚举、状态流转和参数编号。
+- **代码导航**：表格覆盖入口、页面/组件/服务、状态/存储、任务/MQ、接口与必要配置，至少一个仓库内链接。
+- **边界与易错点**：写当前仓库能证明的坑（隐藏入口、重复路由、平台差异、刷新标记、事务边界、幂等、重试、消息顺序、缓存一致性、软删除、时区、并发、权限校验等）。
+- **待确认**：无法证明的内容只写这里，不写进规则正文；跨仓库通用事实放 `AGENTS.md` 或专题文档，不写无锚点泛化条目。
+- **篇幅**：信息密度优先，不靠模板凑行数；README 约 40～140 行，大域 README 约 40～110 行，子文档约 30～140 行；校验对 README <40 行、子文档 <30 行、任意文档 >140 行给警告；H1、定位引用和必备章节不能为空，已保留的可选章节也不能为空。
+- **子文档拆分**：判断标准见 `discovery-patterns.md`《子文档拆分》节，确认包拆分表与分批流程见 `SKILL.md`；用户确认边界后才写文件或调整。
 
 ## 代码定位与证据
 
-- 证据只来自当前仓库实际执行路径上的代码；测试和注释只作线索，与运行代码冲突时以运行代码为准并把冲突放入待确认。
-- 链接用相对路径 Markdown 链接，按文档自身位置计算：单工程 README 位于 `.agent/features/<id>/` 时指向 `src/...` 写 `../../../src/...`；多工程 README 位于 `.agent/features/<project>/<id>/` 时通常写 `../../../../<project>/src/...`（按实际目录）。
-- 链接后紧跟反引号符号名、路由名、函数名或稳定关键字，例如 Markdown 链接后写 `（scene-index、Scene）` 并在括号内用反引号标注符号，生成时实际搜索确认符号存在。
-- 不写行号，不引用仓库外路径、绝对路径或逃出仓库的 `..`；校验脚本会拒绝此类路径并检查链接后的符号是否存在。
-- manifest 的 `code` 是影响检测与快照范围，文档的 `代码导航` 是精确文件/符号导航；两者分工明确，不要把文档里每个链接都搬进 manifest。
+- 证据只来自当前仓库实际执行路径上的代码；测试和注释只作线索，与运行代码冲突时以代码为准并把冲突放入待确认。
+- 链接用相对路径 Markdown 链接，按文档自身位置计算：单工程 README（`.agents/features/<id>/`）指向 `src/...` 写 `../../../src/...`；多工程 README 通常写 `../../../../<project>/src/...`（按实际目录）。
+- 链接后紧跟反引号符号名、路由名、函数名或稳定关键字，如 `（scene-index、Scene）`；生成时搜索确认符号存在。校验按词边界匹配，带点号 token 匹配完整名称（不退回尾部）；目录目标也匹配子目录/文件名与源码文本。
+- 不写行号，不引用仓库外路径、绝对路径或逃出仓库的 `..`；校验拒绝并检查链接后符号是否存在。
+- 文档链接到的仓库源码/配置文件须纳入某业务域 `verification.yaml` 的 `code` 范围，未覆盖时告警；`code` 是影响检测范围，文档 `代码导航` 是精确导航，不要把每个链接都搬进 `code`。
 
 ## 运行架构专题
 
-使用普通 feature 结构登记，单工程命名 `runtime-architecture`，多工程命名 `<project>/runtime-architecture`，不新增 manifest 字段。它只承载跨多个业务域的公共运行机制（启动与装配、线程池与调度、持久层与内存同步、Web/实时通信、前端共享层等），不重复具体业务域规则（业务域通过 `related` 关联，且应双向可发现）。
+使用普通 feature 结构登记，命名 `runtime-architecture`（多工程 `<project>/runtime-architecture`），不新增 manifest 字段；只承载跨业务域公共机制（启动/装配、线程池/调度、持久层/内存同步、Web/实时通信、前端共享层等），不重复业务域规则，业务域通过 `related` 双向关联；生成条件见 `discovery-patterns.md`《运行架构专题》节。
 
-- 结构遵循普通 README/子文档模板；子文档的必备章节与普通子文档一致。
-- `code` 覆盖实际承载跨域机制的启动、线程、持久层、Web、前端共享目录；每条规则附代码依据，不写实现复制。
-- 建议填写 `when_to_read` 和 `keywords`，覆盖启动、线程池、调度、持久层、内存库、路由、前端共享层等任务词。
-- 是否生成由确认包与用户确认决定；后端/全栈多业务域仓库涉及多项跨域机制时默认在确认包中推荐并与业务文档同批生成；不强制所有仓库生成。
-- 若存在专题，`AGENTS.md` 应包含专题阅读入口或关键规则；首次生成写入确认后的内容，已有 `AGENTS.md` 只提示建议文本，不静默改写人工章节。
+- 遵循普通模板；`code` 覆盖实际承载跨域机制的启动、线程、持久层、Web、前端共享目录；每条规则附代码依据，不写实现复制。
+- 建议填 `when_to_read` 与 `keywords`；存在专题时 `AGENTS.md` 应有阅读入口或关键规则（首次生成写确认内容，已有 `AGENTS.md` 只提示建议文本）。
 
 ## AGENTS.md 行为
 
-知识库入口块固定使用下面文本和标记（不改标记名称）：
+固定入口块由校验脚本唯一定义（标记 `<!-- business-features-create:start -->` / `<!-- business-features-create:end -->`，不改标记名）。写入或更新时运行 `node "<skill目录>/scripts/validate-kb.mjs" --print-agents-block` 获取规范块，不要手写或复制旧版；校验比对入口块与脚本模板。
 
-```markdown
-<!-- business-features-create:start -->
-> AI 助手导航入口。业务知识见 [.agent/manifest.yaml](.agent/manifest.yaml)。
-
-## 业务知识库
-
-处理业务需求、修改业务规则或定位业务代码前，先读 `.agent/manifest.yaml`，按当前任务涉及的工程和业务域只加载相关文档，再按文档里的代码定位读取源码。知识库覆盖仓库内全部工程，是业务导航，不替代源码；发现文档与代码不一致时，以代码为准，修改后用 `business-features-sync` 流程同步受影响文档并运行校验脚本。知识库固定位于仓库根目录 `.agent/`，不要在子工程内创建第二份。不要一次加载全部业务文档。
-<!-- business-features-create:end -->
-```
-
-- `AGENTS.md` 不存在：按首次骨架生成——标题（`# <项目名> — Agent Guide`，项目名取仓库名、README 标题或包名中最贴近实际的一个）+ 上述入口块 + `## 项目概述` + `## 关键规则`；概述和规则使用确认包内容，只写可确认事实并附依据，没有可确认规则时只保留通用知识库阅读规则。首次写入后，概述和规则归人工维护。
-- `AGENTS.md` 已存在：有入口块则只替换两个标记之间内容；无则在第一个 H1 及紧邻开头说明之后插入，找不到合适位置插在文件末尾并前后留空行；重复或只有半个标记时合并/补齐为一个合法块并保留标记外全部内容；不确定时先保留原文并把冲突告诉用户。永远不自动修改入口块之外的概述、规则、链接或人工笔记。
+- `AGENTS.md` 不存在：生成 `# <项目名> — Agent Guide` + 规范入口块 + `## 项目概述` + `## 关键规则`（项目名取仓库名/README 标题/包名中最贴近者；概述和规则用确认包内容，只写可确认事实并附依据，无可确认规则时保留通用阅读规则；首次写入后归人工维护）。
+- `AGENTS.md` 已存在：有入口块只替换两标记间内容；无则在首个 H1 及紧邻开头说明后插入，找不到位置插末尾并前后留空行；重复或半个标记时合并/补齐并保留标记外全部内容；不确定先保留原文并告知冲突；永远不自动改标记外内容。
 
 ## 更新协议
 
-### 受影响检测
-
-1. 确认仓库根目录（git 仓库取顶层），确认没有重复 `.agent/manifest.yaml`；扫描全部工程目录对比 manifest 的 `projects`、`features`，新增/移除工程先确认布局。
-2. 用户点名的业务域直接加入范围。
-3. 对每个业务域计算 `code` 范围当前内容校验值：与 `verified` 一致时跳过；否则结合 `baseline` 收集 `git diff --name-only <baseline>`（含暂存/未暂存）和 `git ls-files --others --exclude-standard`，命中 `code` 文件或目录前缀即受影响。
-4. `baseline` 缺失、提交不存在或仓库不可用时视为需要检查，用轻量结构巡检和用户指定范围判断并说明降级原因。
-5. 轻量结构巡检只确认有无清单外的新业务入口、被删除入口或失效路径：查看全部工程的路由、导航、业务模块入口和业务 API 模块清单即可，不重读全部实现。
-
-### 更新原则
-
-- 先读旧文档再做局部编辑，保留成立的人工文字、补充和踩坑记录，只替换失效或与代码冲突的部分；代码是事实来源，冲突时更新为代码行为并在待确认记录冲突，无法确认的内容进待确认。
-- 受影响业务域核对完成后用 `--mark-verified` 把 `baseline` 设为当前 `HEAD` 并记录 `verified` 代码快照；没处理的不要改。工作区不干净时仍记录 `HEAD`，同时保存快照，后续 `--changed` 只对快照之后再次变化的代码报告该业务域。
-- 新业务域和调整子文档拆分边界必须先经用户确认再加入 manifest、生成或重构文档；无 git 时不写 `baseline`，仍可用 `--mark-verified` 写入快照。
+- 受影响检测：读 `verification.yaml` 的 `code`/`baseline`/`baseline_branch`/`verified`；先比较 `code` 当前内容快照，与 `verified` 不一致才结合 `baseline` 用 `git diff --name-only <baseline>`（含暂存/未暂存）与未跟踪文件匹配 `code` 前缀；`baseline` 缺失、提交不存在、无 git 或当前分支与 `baseline_branch` 不一致时降级/告警并需结构巡检或切回分支。`--changed` 另输出按 `related` 关联的间接受影响域和未归属任何业务域 `code` 范围的现有变更文件（只提示，不自动更新快照）；轻量结构巡检只确认清单外新入口、已删除入口或失效路径，不重读实现。
+- 更新原则：先读旧文档再局部编辑，保留人工内容，只替换失效或与代码冲突部分（冲突以代码为准并在待确认记录，无法确认的进待确认）；核对后用 `--mark-verified` 更新 `baseline`（当前 `HEAD`）、`baseline_branch`（当前分支）、`verified`（当前 `code` 快照），未核对的不改；新业务域和调整拆分边界须先经用户确认再加入 manifest 与 `verification.yaml`，无 git 不写 `baseline` 但仍可写快照。
 
 ## 校验脚本
 
-在仓库根目录运行 `node "<skill目录>/scripts/validate-kb.mjs"`；支持 `--root <仓库根目录>`、`--changed`、`--mark-verified <feature-id[,feature-id]>|<project>/*|all`、`--verbose`、`--help`。脚本零第三方依赖，检查内容：
+在仓库根运行 `node "<skill目录>/scripts/validate-kb.mjs"`；支持 `--root`、`--changed`、`--mark-verified <feature-id[,feature-id]>|<project>/*|all`、`--print-agents-block`、`--verbose`、`--help`。零第三方依赖，主要检查：
 
-- manifest 可解析，字段、id、工程声明、路径、`related`、`baseline`、`verified`、`when_to_read`、`keywords` 合法；根目录不是 git 顶层或存在子目录重复 `.agent/manifest.yaml` 时报错。
-- 支持单工程/多工程布局，校验 `project`、feature key、`docs` 目录与 `README.md` 位置；发现未声明工程目录或多工程目录给出警告。
-- `docs` 与 `features/` 文档一一对应；各类文档具备对应必备章节且非空，已保留的可选/非必备章节非空；代码导航含表格和仓库内链接；大域 README 的 `## 子文档` 为表格并链接全部登记子文档。
-- 全部本地 Markdown 链接留在仓库内且目标存在；链接后紧跟 `（...）` 括号内用反引号标注的符号需在目标文件/目录源码中存在，失效符号报错。
-- 过短文档（README <40 行、子文档 <30 行）、过长文档（>140 行）、待确认项 >5 条给警告。
-- `AGENTS.md` 有且仅有一个合法入口块且指向 `.agent/manifest.yaml`；缺少项目概述/关键规则标题给警告（兼容人工维护结构）。
-- manifest 体积过大（如超过约 32KB）或单个业务域 `code` 条目过多（如超过 12 项）给警告，提醒精简路由范围。
-- 存在 `runtime-architecture` 专题时，`AGENTS.md` 未提及专题入口给警告；专题 `related` 列出的业务域未反向关联该专题给警告。
-- `--changed` 按 `verified` 快照和 `baseline` 输出受影响业务域及文件；`--mark-verified` 校验通过后更新指定 feature 的 `baseline`（git 仓库）并写入当前 `code` 范围 `verified` 快照，只改 manifest 对应字段行。
+- `manifest.yaml`：字段/id/工程/路径/`related` 合法；不得含 `code`/`baseline`/`baseline_branch`/`verified`/`docs`/`project`；根为 git 顶层且无重复 `.agents/manifest.yaml`。
+- `verification.yaml`：`version` 为 1、key 与 manifest 一致；`code` 路径存在且无通配符/绝对路径/`..`；`baseline`/`baseline_branch`/`verified` 合法；分支不一致或 detached HEAD 给聚合警告。
+- 布局与文档：key 与 `projects` 一致；各域目录须有 `README.md` 且只允许扁平 `.md`，游离文档或嵌套子目录报错；必备章节非空、保留的可选章节非空；代码导航有表格和仓库内链接；大域 README `## 子文档` 表格与目录子文档双向一致。
+- 链接与符号：本地链接在仓库内且目标存在；括号内反引号符号按词边界与完整点号匹配（目录目标也匹配子目录/文件名与源码文本）；文档引用源码未纳入任何域 `code` 给警告。
+- 警告项：README <40 行、子文档 <30 行、任意文档 >140 行、待确认 >5 条、无锚点待确认（正文 `无`/`无。`/`（无）` 豁免）、manifest >24KB、verification >32KB、单域 `code` >20 项、专题 `AGENTS.md` 无入口或业务域未反向 `related`、缺 `项目概述`/`关键规则` 标题、发现未声明工程目录。
+- `AGENTS.md`：有且仅有一个合法入口块且与 `--print-agents-block` 模板一致，标记外无业务入口标记片段。
+- `--changed` 输出直接受影响域及文件、related 间接受影响域、未归属任何域 `code` 的现有变更文件；`--mark-verified` 只更新指定 feature 的 `baseline`/`baseline_branch`（git）与当前 `code` 的 `verified` 快照。

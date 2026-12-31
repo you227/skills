@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 校验当前仓库的 .agent 业务知识库与 AGENTS.md 入口。
+// 校验当前仓库的 .agents 业务知识库与 AGENTS.md 入口。
 // 零第三方依赖：使用 Node 内置模块和一个受限 YAML 子集解析器。
 import fs from "node:fs";
 import path from "node:path";
@@ -8,6 +8,19 @@ import { createHash } from "node:crypto";
 
 const START_MARKER = "<!-- business-features-create:start -->";
 const END_MARKER = "<!-- business-features-create:end -->";
+const AGENTS_BLOCK = [
+  START_MARKER,
+  "> AI 助手导航入口。业务知识见 [.agents/manifest.yaml](.agents/manifest.yaml)。",
+  "",
+  "## 业务知识库",
+  "",
+  "处理业务需求、修改业务规则或定位业务代码前，先读 `.agents/manifest.yaml`，按当前任务涉及的工程和业务域只加载相关文档，再按文档里的代码定位读取源码；文档目录由 feature key 推导（`.agents/features/<feature-key>/`），入口为 `README.md`，子文档见其 `## 子文档` 表格；只有校验或同步代码快照时才需要查看 `.agents/verification.yaml`。知识库覆盖仓库内全部工程，是业务导航，不替代源码；发现文档与代码不一致时，以代码为准，修改后用 `business-features-sync` 流程同步受影响文档并运行校验脚本。知识库固定位于仓库根目录 `.agents/`，不要在子工程内创建第二份。不要一次加载全部业务文档。",
+  END_MARKER,
+].join("\n");
+const AGENTS_BLOCK_BODY = AGENTS_BLOCK.slice(
+  START_MARKER.length + 1,
+  AGENTS_BLOCK.length - END_MARKER.length - 1
+).trim();
 const README_SINGLE_SECTIONS = [
   "业务概览",
   "核心流程",
@@ -39,8 +52,9 @@ const IGNORED_DIRS = new Set(["node_modules", "target", "dist", "build", ".git",
 const MIN_README_LINES = 40;
 const MIN_SUBDOC_LINES = 30;
 const MAX_DOC_LINES = 140;
-const MAX_MANIFEST_WARN_BYTES = 32 * 1024;
-const MAX_FEATURE_CODE_WARN_ITEMS = 12;
+const MAX_MANIFEST_WARN_BYTES = 24 * 1024;
+const MAX_VERIFICATION_WARN_BYTES = 32 * 1024;
+const MAX_FEATURE_CODE_WARN_ITEMS = 20;
 
 const errors = [];
 const warnings = [];
@@ -84,7 +98,7 @@ function samePath(a, b) {
 function findRootUpward(startDir) {
   let current = path.resolve(startDir);
   while (true) {
-    if (fs.existsSync(path.join(current, ".agent", "manifest.yaml"))) return current;
+    if (fs.existsSync(path.join(current, ".agents", "manifest.yaml"))) return current;
     const parent = path.dirname(current);
     if (parent === current) return null;
     current = parent;
@@ -92,13 +106,14 @@ function findRootUpward(startDir) {
 }
 
 const USAGE =
-  "用法: node validate-kb.mjs [--root <仓库根目录>] [--changed] [--mark-verified <feature-id|all|工程/*>] [--verbose]";
+  "用法: node validate-kb.mjs [--root <仓库根目录>] [--changed] [--mark-verified <feature-id|all|工程/*>] [--verbose] [--print-agents-block]";
 
 function collectArgs() {
   const args = process.argv.slice(2);
   let rootArg = null;
   let changed = false;
   let verbose = false;
+  let printAgentsBlock = false;
   const markVerified = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--root") {
@@ -111,6 +126,8 @@ function collectArgs() {
       changed = true;
     } else if (args[i] === "--verbose") {
       verbose = true;
+    } else if (args[i] === "--print-agents-block") {
+      printAgentsBlock = true;
     } else if (args[i] === "--mark-verified") {
       const value = args[++i];
       if (!value) {
@@ -131,11 +148,11 @@ function collectArgs() {
   if (rootArg) {
     root = path.resolve(rootArg);
   } else {
-    // 默认从当前目录向上寻找 .agent/manifest.yaml，避免在子目录执行时找不到知识库
+    // 默认从当前目录向上寻找 .agents/manifest.yaml，避免在子目录执行时找不到知识库
     const discovered = findRootUpward(process.cwd());
     root = discovered || process.cwd();
   }
-  return { root, changed, verbose, markVerified };
+  return { root, changed, verbose, markVerified, printAgentsBlock };
 }
 
 // ---------- 受限 YAML 解析器 ----------
@@ -414,6 +431,45 @@ function checkLinksInContent(content, docAbs, rootReal, category) {
   return localCount;
 }
 
+function isPathInCodeScope(file, codePath) {
+  return file === codePath || file.startsWith(codePath.endsWith("/") ? codePath : `${codePath}/`);
+}
+
+const CODE_LINK_EXTENSIONS = /\.(java|ts|tsx|js|jsx|vue|xml|properties|json|ya?ml)$/i;
+
+function collectLinkedCodeFiles(content, docAbs, rootReal) {
+  const result = new Set();
+  for (const link of extractMarkdownLinks(content)) {
+    if (link.image) continue;
+    const target = parseLinkTarget(link.raw);
+    if (!target || target.startsWith("#")) continue;
+    if (/^[A-Za-z]:[\\/]/.test(target)) continue;
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(target)) continue;
+    if (target.includes("\\")) continue;
+    const withoutFragment = target.split("#")[0].split("?")[0];
+    if (!withoutFragment || withoutFragment.startsWith("/")) continue;
+    let decoded;
+    try {
+      decoded = decodeURIComponent(withoutFragment);
+    } catch {
+      continue;
+    }
+    const resolved = path.resolve(path.dirname(docAbs), decoded);
+    if (!isInsideRoot(rootReal, resolved) || !fs.existsSync(resolved)) continue;
+    let stat;
+    try {
+      stat = fs.statSync(resolved);
+    } catch {
+      continue;
+    }
+    if (!stat.isFile() || !CODE_LINK_EXTENSIONS.test(resolved)) continue;
+    const relativePosix = toPosix(path.relative(root, resolved));
+    if (relativePosix.startsWith(".agents/")) continue;
+    result.add(relativePosix);
+  }
+  return [...result];
+}
+
 function hasLocalMarkdownLink(content) {
   return extractMarkdownLinks(content).some((link) => {
     const target = parseLinkTarget(link.raw);
@@ -444,7 +500,7 @@ function listMarkdownFiles(dir) {
 
 function findNestedAgentManifests(rootReal) {
   const result = [];
-  const rootAgentAbs = path.join(rootReal, ".agent");
+  const rootAgentAbs = path.join(rootReal, ".agents");
   const stack = [rootReal];
   while (stack.length > 0) {
     const current = stack.pop();
@@ -457,7 +513,7 @@ function findNestedAgentManifests(rootReal) {
     for (const entry of entries) {
       if (!entry.isDirectory() || IGNORED_DIRS.has(entry.name)) continue;
       const full = path.join(current, entry.name);
-      if (entry.name === ".agent") {
+      if (entry.name === ".agents") {
         if (path.resolve(full) !== path.resolve(rootAgentAbs) && fs.existsSync(path.join(full, "manifest.yaml"))) {
           result.push(toPosix(path.relative(rootReal, path.join(full, "manifest.yaml"))));
         }
@@ -553,6 +609,17 @@ function isSimpleSymbolToken(token) {
   return true;
 }
 
+function containsSymbolToken(text, token) {
+  const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(`(^|[^A-Za-z0-9_])${escaped}([^A-Za-z0-9_]|$)`);
+  return pattern.test(text);
+}
+
+function isNoPendingItem(item) {
+  const body = item.replace(/^\*\*[^*]+\*\*\s*[：:]\s*/, "").trim();
+  return /^(?:无|无。|（无）|\(无\))$/.test(body);
+}
+
 const symbolFileCache = new Map();
 function readTextFile(abs) {
   if (!symbolFileCache.has(abs)) {
@@ -579,11 +646,12 @@ function symbolExistsInDir(dirAbs, symbol) {
     }
     for (const entry of entries) {
       if (["node_modules", "target", "dist", "build", ".git"].includes(entry.name)) continue;
+      if (containsSymbolToken(entry.name, symbol)) return true;
       const full = path.join(current, entry.name);
       if (entry.isDirectory()) {
         stack.push(full);
       } else if (entry.isFile() && /\.(java|ts|tsx|js|jsx|vue|xml|properties|json)$/.test(entry.name)) {
-        if (readTextFile(full).includes(symbol)) return true;
+        if (containsSymbolToken(readTextFile(full), symbol)) return true;
       }
     }
   }
@@ -616,15 +684,9 @@ function checkReferencedSymbols(content, docAbs, rootReal, category) {
     for (const token of tokens) {
       if (!isSimpleSymbolToken(token)) continue;
       checked++;
-      const candidates = [token];
-      if (token.includes(".")) {
-        const tail = token.split(".").filter(Boolean).pop();
-        if (tail && tail !== token) candidates.push(tail);
-      }
-      const found =
-        stat.isFile()
-          ? candidates.some((candidate) => readTextFile(resolved).includes(candidate))
-          : candidates.some((candidate) => symbolExistsInDir(resolved, candidate));
+      const found = stat.isFile()
+        ? containsSymbolToken(readTextFile(resolved), token)
+        : symbolExistsInDir(resolved, token);
       if (!found) {
         fail(category, `链接后的符号在目标中不存在: ${token}（${target}）`);
       }
@@ -654,14 +716,19 @@ function discoverProjectDirs(rootReal) {
 
 // ---------- 主流程 ----------
 const cli = collectArgs();
+if (cli.printAgentsBlock) {
+  console.log(AGENTS_BLOCK);
+  process.exit(0);
+}
 const root = cli.root;
 if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
   console.error(`根目录不存在: ${root}`);
   process.exit(2);
 }
 const rootReal = fs.realpathSync(root);
-const manifestAbs = path.join(root, ".agent", "manifest.yaml");
-const featuresDirAbs = path.join(root, ".agent", "features");
+const manifestAbs = path.join(root, ".agents", "manifest.yaml");
+const verificationAbs = path.join(root, ".agents", "verification.yaml");
+const featuresDirAbs = path.join(root, ".agents", "features");
 
 if (!fs.existsSync(manifestAbs)) {
   fail("manifest", `找不到 ${toPosix(path.relative(root, manifestAbs))}`);
@@ -675,7 +742,7 @@ try {
   if (manifestBytes > MAX_MANIFEST_WARN_BYTES) {
     warn(
       "manifest",
-      `manifest.yaml 体积较大（${Math.round(manifestBytes / 1024)}KB），建议将 code 精简为目录/核心入口，详细文件定位放文档代码导航`
+      `manifest.yaml 体积较大（${Math.round(manifestBytes / 1024)}KB），建议精简摘要/阅读提示等路由元数据`
     );
   }
   manifest = parseYaml(rawManifest);
@@ -696,7 +763,7 @@ if (manifest.language !== undefined && !isNonEmptyString(manifest.language)) {
   fail("manifest", "language 必须是非空字符串");
 }
 
-// projects 声明：存在则使用多工程布局 .agent/features/<工程>/<业务域>/，省略则使用单工程布局 .agent/features/<业务域>/
+// projects 声明：存在则使用多工程布局 .agents/features/<工程>/<业务域>/，省略则使用单工程布局 .agents/features/<业务域>/
 let multiProject = false;
 const projects = new Map();
 if (manifest.projects !== undefined && manifest.projects !== null) {
@@ -742,6 +809,43 @@ if (!isPlainObject(manifest.features) || Object.keys(manifest.features).length =
 const featureIds = Object.keys(manifest.features);
 const featureIdSet = new Set(featureIds);
 
+// verification.yaml：代码范围与同步状态，仅由校验/同步脚本使用
+let verificationFeatures = null;
+if (!fs.existsSync(verificationAbs)) {
+  fail("verification", "找不到 .agents/verification.yaml");
+} else {
+  try {
+    const rawVerification = fs.readFileSync(verificationAbs, "utf8");
+    const verificationBytes = Buffer.byteLength(rawVerification, "utf8");
+    if (verificationBytes > MAX_VERIFICATION_WARN_BYTES) {
+      warn(
+        "verification",
+        `verification.yaml 体积较大（${Math.round(verificationBytes / 1024)}KB），建议将 code 精简为目录/核心入口，详细文件定位放文档代码导航`
+      );
+    }
+    const verification = parseYaml(rawVerification);
+    if (!isPlainObject(verification)) {
+      fail("verification", "顶层必须是映射");
+    } else {
+      if (String(verification.version ?? "") !== "1") {
+        fail("verification", `version 必须为 1，当前为 ${JSON.stringify(verification.version)}`);
+      }
+      if (!isPlainObject(verification.features) || Object.keys(verification.features).length === 0) {
+        fail("verification", "features 必须是非空映射");
+      } else {
+        verificationFeatures = verification.features;
+        for (const key of Object.keys(verificationFeatures)) {
+          if (!featureIdSet.has(key)) {
+            fail("verification", `发现未在 manifest.features 声明的业务域: ${key}`);
+          }
+        }
+      }
+    }
+  } catch (error) {
+    fail("verification", `YAML 解析失败: ${error.message}`);
+  }
+}
+
 function parseFeatureKey(rawKey) {
   if (rawKey.includes("/")) {
     if (!multiProject) {
@@ -770,9 +874,12 @@ function parseFeatureKey(rawKey) {
 }
 const registeredDocs = new Map(); // 仓库相对路径 -> feature id
 const readmeByFeature = new Map();
+const docsByFeature = new Map(); // feature id -> 文档仓库相对路径列表（README 优先）
 const featureInfo = new Map();
+const baselineBranchRecords = [];
 let hasGit = false;
 let gitHead = null;
+let gitBranch = null;
 
 try {
   const inside = execFileSync("git", ["-C", root, "rev-parse", "--is-inside-work-tree"], {
@@ -788,6 +895,16 @@ try {
       .toString()
       .trim();
     try {
+      const branch = execFileSync("git", ["-C", root, "rev-parse", "--abbrev-ref", "HEAD"], {
+        stdio: ["ignore", "pipe", "ignore"],
+      })
+        .toString()
+        .trim();
+      gitBranch = branch && branch !== "HEAD" ? branch : null;
+    } catch {
+      gitBranch = null;
+    }
+    try {
       const gitTop = execFileSync("git", ["-C", root, "rev-parse", "--show-toplevel"], {
         stdio: ["ignore", "pipe", "ignore"],
       })
@@ -798,7 +915,7 @@ try {
         if (!samePath(rootReal, gitTopResolved)) {
           fail(
             "layout",
-            `知识库根目录不是 git 顶层目录：根目录=${toPosix(rootReal)}，git 顶层=${toPosix(gitTopResolved)}；请把 .agent 和 AGENTS.md 放在仓库根目录`
+            `知识库根目录不是 git 顶层目录：根目录=${toPosix(rootReal)}，git 顶层=${toPosix(gitTopResolved)}；请把 .agents 和 AGENTS.md 放在仓库根目录`
           );
         }
       }
@@ -812,7 +929,7 @@ try {
 
 const nestedManifests = findNestedAgentManifests(rootReal);
 for (const nested of nestedManifests) {
-  fail("layout", `发现重复知识库（子目录 .agent/manifest.yaml）: ${nested}；整个仓库只能在根目录保留一份 .agent`);
+  fail("layout", `发现重复知识库（子目录 .agents/manifest.yaml）: ${nested}；整个仓库只能在根目录保留一份 .agents`);
 }
 
 function checkBaselineCommit(featureId, baseline) {
@@ -847,14 +964,24 @@ for (const featureId of featureIds) {
     continue;
   }
 
-  if (multiProject) {
-    if (!isNonEmptyString(feature.project)) {
-      fail(category, `project 必须填写且等于 ${featureProject}`);
-    } else if (feature.project !== featureProject) {
-      fail(category, `project 必须与 feature key 前缀一致: ${featureProject}`);
+  const forbiddenManifestFields = {
+    code: "code 应写在 .agents/verification.yaml，不要保留在 manifest.yaml",
+    baseline: "baseline 应写在 .agents/verification.yaml，不要保留在 manifest.yaml",
+    verified: "verified 应写在 .agents/verification.yaml，不要保留在 manifest.yaml",
+    docs: "文档集合由 feature key 的目录约定派生，不要写进 manifest.yaml",
+    project: "工程由 feature key 前缀决定，不要写进 manifest.yaml",
+  };
+  for (const [field, message] of Object.entries(forbiddenManifestFields)) {
+    if (feature[field] !== undefined && feature[field] !== null) {
+      fail(category, message);
     }
-  } else if (feature.project !== undefined && feature.project !== null && feature.project !== "") {
-    fail(category, "单工程布局不需要 project 字段；如需多工程布局请声明 projects");
+  }
+  const verificationEntry =
+    verificationFeatures && Object.prototype.hasOwnProperty.call(verificationFeatures, featureId)
+      ? verificationFeatures[featureId]
+      : null;
+  if (verificationFeatures && !Object.prototype.hasOwnProperty.call(verificationFeatures, featureId)) {
+    fail(category, "verification.yaml 缺少该业务域条目");
   }
 
   if (!isNonEmptyString(feature.title)) fail(category, "title 必须是非空字符串");
@@ -871,109 +998,97 @@ for (const featureId of featureIds) {
       });
     }
   }
-  if (feature.verified !== undefined && feature.verified !== null && feature.verified !== "") {
-    if (!isNonEmptyString(feature.verified) || !/^sha256:[0-9a-f]{64}$/.test(feature.verified)) {
-      fail(category, `verified 必须是 validate-kb.mjs 写入的 sha256 快照校验值: ${JSON.stringify(feature.verified)}`);
-    }
-  }
-
   const docsPrefix = multiProject
-    ? `.agent/features/${featureProject}/${featureShortId}/`
-    : `.agent/features/${featureShortId}/`;
+    ? `.agents/features/${featureProject}/${featureShortId}/`
+    : `.agents/features/${featureShortId}/`;
 
-  // docs
+  // docs（目录驱动：feature key 映射目录，扁平 .md，README.md 为入口）
   const docs = [];
-  if (!Array.isArray(feature.docs) || feature.docs.length === 0) {
-    fail(category, "docs 必须是非空列表");
+  const featureDirAbs = path.join(root, ...docsPrefix.replace(/\/+$/, "").split("/"));
+  if (!fs.existsSync(featureDirAbs) || !fs.statSync(featureDirAbs).isDirectory()) {
+    fail(category, `文档目录不存在: ${docsPrefix}`);
   } else {
-    const seenInFeature = new Set();
-    feature.docs.forEach((rawDoc, index) => {
-      const label = `docs[${index}]`;
-      const pathError = validateRepoRelativePath(rawDoc);
-      if (pathError) {
-        fail(category, `${label} ${pathError}: ${JSON.stringify(rawDoc)}`);
-        return;
+    const entries = fs
+      .readdirSync(featureDirAbs, { withFileTypes: true })
+      .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        fail(category, `文档目录只允许直接子级 .md 文件，不支持嵌套子目录: ${docsPrefix}${entry.name}/`);
+        continue;
       }
-      const normalized = rawDoc.replace(/\/+$/, "");
-      if (seenInFeature.has(normalized)) {
-        fail(category, `${label} 重复登记: ${normalized}`);
-        return;
-      }
-      seenInFeature.add(normalized);
-      if (!normalized.toLowerCase().endsWith(".md")) {
-        fail(category, `${label} 必须是 .md 文档: ${normalized}`);
-        return;
-      }
-      const prefix = docsPrefix;
-      if (!normalized.startsWith(prefix)) {
-        fail(category, `${label} 必须位于 ${prefix} 下: ${normalized}`);
-        return;
-      }
-      const abs = path.join(root, ...normalized.split("/"));
-      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) {
-        fail(category, `${label} 文件不存在: ${normalized}`);
-        return;
-      }
-      if (registeredDocs.has(normalized)) {
-        fail(category, `${label} 与 ${registeredDocs.get(normalized)} 重复登记: ${normalized}`);
-        return;
-      }
-      registeredDocs.set(normalized, featureId);
-      docs.push(normalized);
+      if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
+      docs.push(`${docsPrefix}${entry.name}`);
+    }
+    docs.sort((a, b) => {
+      const aReadme = a === `${docsPrefix}README.md`;
+      const bReadme = b === `${docsPrefix}README.md`;
+      if (aReadme !== bReadme) return aReadme ? -1 : 1;
+      return a < b ? -1 : a > b ? 1 : 0;
     });
-
     const expectedReadme = `${docsPrefix}README.md`;
-    if (!seenInFeature.has(expectedReadme)) {
-      fail(category, `docs 必须包含 ${expectedReadme}`);
+    if (!docs.includes(expectedReadme)) {
+      fail(category, `缺少入口文档: ${expectedReadme}`);
     } else {
       readmeByFeature.set(featureId, expectedReadme);
     }
+    for (const docPath of docs) {
+      if (registeredDocs.has(docPath)) {
+        fail(category, `文档与 ${registeredDocs.get(docPath)} 重复: ${docPath}`);
+        continue;
+      }
+      registeredDocs.set(docPath, featureId);
+    }
   }
+  docsByFeature.set(featureId, docs);
 
-  // code
+  // code（来自 verification.yaml）
   const codePaths = [];
-  if (!Array.isArray(feature.code) || feature.code.length === 0) {
-    fail(category, "code 必须是非空列表");
-  } else {
-    const seenCode = new Set();
-    feature.code.forEach((rawCode, index) => {
-      const label = `code[${index}]`;
-      const pathError = validateRepoRelativePath(rawCode);
-      if (pathError) {
-        fail(category, `${label} ${pathError}: ${JSON.stringify(rawCode)}`);
-        return;
-      }
-      const normalized = rawCode.replace(/\/+$/, "");
-      if (/[*?[\]{}]/.test(normalized)) {
-        fail(category, `${label} 不支持通配符，只能写真实文件或目录: ${normalized}`);
-        return;
-      }
-      if (seenCode.has(normalized)) {
-        fail(category, `${label} 重复: ${normalized}`);
-        return;
-      }
-      seenCode.add(normalized);
-      const abs = path.join(root, ...normalized.split("/"));
-      if (!fs.existsSync(abs)) {
-        fail(category, `${label} 路径不存在: ${normalized}`);
-        return;
-      }
-      try {
-        if (!isInsideRoot(rootReal, fs.realpathSync(abs))) {
-          fail(category, `${label} 经符号链接指向仓库外: ${normalized}`);
+  if (verificationEntry !== null && !isPlainObject(verificationEntry)) {
+    fail(category, "verification.yaml 中该业务域配置必须是映射");
+  } else if (verificationEntry !== null) {
+    if (!Array.isArray(verificationEntry.code) || verificationEntry.code.length === 0) {
+      fail(category, "verification.yaml 中 code 必须是非空列表");
+    } else {
+      const seenCode = new Set();
+      verificationEntry.code.forEach((rawCode, index) => {
+        const label = `verification.code[${index}]`;
+        const pathError = validateRepoRelativePath(rawCode);
+        if (pathError) {
+          fail(category, `${label} ${pathError}: ${JSON.stringify(rawCode)}`);
           return;
         }
-      } catch {
-        fail(category, `${label} 无法解析路径: ${normalized}`);
-        return;
+        const normalized = rawCode.replace(/\/+$/, "");
+        if (/[*?[\]{}]/.test(normalized)) {
+          fail(category, `${label} 不支持通配符，只能写真实文件或目录: ${normalized}`);
+          return;
+        }
+        if (seenCode.has(normalized)) {
+          fail(category, `${label} 重复: ${normalized}`);
+          return;
+        }
+        seenCode.add(normalized);
+        const abs = path.join(root, ...normalized.split("/"));
+        if (!fs.existsSync(abs)) {
+          fail(category, `${label} 路径不存在: ${normalized}`);
+          return;
+        }
+        try {
+          if (!isInsideRoot(rootReal, fs.realpathSync(abs))) {
+            fail(category, `${label} 经符号链接指向仓库外: ${normalized}`);
+            return;
+          }
+        } catch {
+          fail(category, `${label} 无法解析路径: ${normalized}`);
+          return;
+        }
+        codePaths.push(normalized);
+      });
+      if (codePaths.length > MAX_FEATURE_CODE_WARN_ITEMS) {
+        warn(
+          category,
+          `verification.yaml 中 code 条目较多（${codePaths.length} 项），建议只保留核心目录/入口，详细文件定位放文档代码导航`
+        );
       }
-      codePaths.push(normalized);
-    });
-    if (codePaths.length > MAX_FEATURE_CODE_WARN_ITEMS) {
-      warn(
-        category,
-        `code 条目较多（${codePaths.length} 项），manifest 只保留核心目录/入口，详细文件定位放文档代码导航`
-      );
     }
   }
 
@@ -1005,26 +1120,71 @@ for (const featureId of featureIds) {
     }
   }
 
-  // baseline
+  // baseline 与 verified（来自 verification.yaml）
   let baseline = null;
-  if (feature.baseline !== undefined && feature.baseline !== null && feature.baseline !== "") {
-    if (!isNonEmptyString(feature.baseline) || !/^[0-9a-fA-F]{7,40}$/.test(feature.baseline)) {
-      fail(category, `baseline 必须是 7-40 位十六进制提交哈希: ${JSON.stringify(feature.baseline)}`);
-    } else {
-      baseline = feature.baseline;
-      checkBaselineCommit(featureId, baseline);
+  let baselineBranch = null;
+  let verifiedValue = null;
+  if (verificationEntry !== null && isPlainObject(verificationEntry)) {
+    if (verificationEntry.baseline !== undefined && verificationEntry.baseline !== null && verificationEntry.baseline !== "") {
+      if (!isNonEmptyString(verificationEntry.baseline) || !/^[0-9a-fA-F]{7,40}$/.test(verificationEntry.baseline)) {
+        fail(category, `verification.yaml 中 baseline 必须是 7-40 位十六进制提交哈希: ${JSON.stringify(verificationEntry.baseline)}`);
+      } else {
+        baseline = verificationEntry.baseline;
+        checkBaselineCommit(featureId, baseline);
+      }
+      if (verificationEntry.baseline_branch !== undefined && verificationEntry.baseline_branch !== null && verificationEntry.baseline_branch !== "") {
+        if (!isNonEmptyString(verificationEntry.baseline_branch)) {
+          fail(category, "verification.yaml 中 baseline_branch 必须是非空分支名字符串");
+        } else {
+          baselineBranch = verificationEntry.baseline_branch;
+        }
+      } else if (hasGit) {
+        warn(category, "verification.yaml 未设置 baseline_branch，分支切换保护降级");
+      }
+    } else if (hasGit) {
+      warn(category, "verification.yaml 未设置 baseline，自动增量检测会降级");
     }
-  } else if (hasGit) {
-    warn(category, "未设置 baseline，自动增量检测会降级");
+    if (verificationEntry.verified !== undefined && verificationEntry.verified !== null && verificationEntry.verified !== "") {
+      if (!isNonEmptyString(verificationEntry.verified) || !/^sha256:[0-9a-f]{64}$/.test(verificationEntry.verified)) {
+        fail(category, `verification.yaml 中 verified 必须是 sha256 快照校验值: ${JSON.stringify(verificationEntry.verified)}`);
+      } else {
+        verifiedValue = verificationEntry.verified;
+      }
+    }
   }
+  if (baselineBranch) baselineBranchRecords.push({ featureId, branch: baselineBranch });
 
   featureInfo.set(featureId, {
-    docs,
     codePaths,
     related,
     baseline,
-    verified: isNonEmptyString(feature.verified) ? feature.verified : null,
+    verified: verifiedValue,
   });
+}
+
+// baseline_branch 分支一致性检查（聚合告警）
+if (hasGit) {
+  if (!gitBranch) {
+    warn("baseline", "当前 git 处于分离 HEAD 或无法读取分支名，无法校验 baseline_branch");
+  } else {
+    const mismatches = new Map();
+    for (const record of baselineBranchRecords) {
+      if (record.branch !== gitBranch) {
+        if (!mismatches.has(record.branch)) mismatches.set(record.branch, []);
+        mismatches.get(record.branch).push(record.featureId);
+      }
+    }
+    for (const [recorded, ids] of mismatches) {
+      const detail =
+        ids.length <= 3
+          ? ids.join(", ")
+          : `${ids.slice(0, 3).join(", ")} 等 ${ids.length} 个业务域`;
+      warn(
+        "baseline",
+        `当前 git 分支 ${gitBranch} 与 verification.yaml 中 baseline_branch ${recorded} 不一致（${detail}），--changed 可能包含其他分支差异；请切回分支或核对后重新 --mark-verified`
+      );
+    }
+  }
 }
 
 // 工程目录声明检查
@@ -1064,12 +1224,12 @@ for (const runtimeId of featureIds.filter((id) => id === "runtime-architecture" 
   }
 }
 
-// features 目录下的文档必须全部登记，且只能登记在自己的目录下
+// features 目录下的文档必须归属于某个已声明业务域
 const allFeatureDocs = listMarkdownFiles(featuresDirAbs);
 for (const abs of allFeatureDocs) {
   const relativePosix = toPosix(path.relative(root, abs));
   if (!registeredDocs.has(relativePosix)) {
-    fail("docs", `文档未登记到 manifest: ${relativePosix}`);
+    fail("docs", `文档未归属任何已声明业务域: ${relativePosix}`);
   }
 }
 
@@ -1089,6 +1249,14 @@ for (const [relativePosix, featureId] of registeredDocs.entries()) {
   stats.localLinks += checkLinksInContent(content, abs, rootReal, category);
   const symbolCount = checkReferencedSymbols(content, abs, rootReal, category);
   if (cli.verbose) console.log(`[symbols] ${relativePosix}: 检查 ${symbolCount} 个符号`);
+  const allCodePaths = [...featureInfo.values()].flatMap((info) => info.codePaths);
+  for (const linkedCode of collectLinkedCodeFiles(content, abs, rootReal)) {
+    if (allCodePaths.some((codePath) => isPathInCodeScope(linkedCode, codePath))) continue;
+    warn(
+      category,
+      `文档引用的源码未纳入任何业务域 code 范围: ${linkedCode}（请在所属业务域 verification.yaml 增补 code 或调整文档依据）`
+    );
+  }
 
   if (!/^#\s+\S/m.test(content)) {
     fail(category, "缺少 H1 标题");
@@ -1098,9 +1266,8 @@ for (const [relativePosix, featureId] of registeredDocs.entries()) {
   }
 
   const isReadme = readmeByFeature.get(featureId) === relativePosix;
-  const info = featureInfo.get(featureId);
   const readmePath = readmeByFeature.get(featureId);
-  const subdocPaths = info ? info.docs.filter((docPath) => docPath !== readmePath) : [];
+  const subdocPaths = (docsByFeature.get(featureId) || []).filter((docPath) => docPath !== readmePath);
   const sections = extractSections(content);
 
   let requiredSections;
@@ -1123,9 +1290,21 @@ for (const [relativePosix, featureId] of registeredDocs.entries()) {
   }
   const pendingSection = sections.get("待确认 / 当前目录代码未体现");
   if (pendingSection) {
-    const pendingCount = (pendingSection.match(/^- /gm) || []).length;
+    const pendingItems = pendingSection
+      .split(/\r?\n/)
+      .map((line) => line.match(/^-\s+(.*)$/))
+      .filter(Boolean)
+      .map((match) => match[1].trim());
+    const pendingCount = pendingItems.length;
     if (pendingCount > 5) {
       warn(category, `待确认项较多（${pendingCount} 条），建议确认或拆分`);
+    }
+    const unanchored = pendingItems.filter((item) => !/`[^`]+`/.test(item) && !isNoPendingItem(item));
+    if (unanchored.length > 0) {
+      warn(
+        category,
+        `待确认项存在无锚点条目（${unanchored.length} 条），请用反引号标注相关符号/路径，或移到 AGENTS.md / 专题文档`
+      );
     }
   }
 
@@ -1160,9 +1339,9 @@ for (const [relativePosix, featureId] of registeredDocs.entries()) {
     }
   }
 
-  if (isReadme && subdocPaths.length > 0) {
+  if (isReadme) {
     const subdocSection = sections.get("子文档");
-    if (subdocSection) {
+    if (subdocPaths.length > 0 && subdocSection) {
       if (!hasMarkdownTable(subdocSection)) {
         fail(category, "## 子文档 必须包含 Markdown 表格");
       }
@@ -1172,6 +1351,32 @@ for (const [relativePosix, featureId] of registeredDocs.entries()) {
         const linkPattern = new RegExp(`\\]\\((?:\\.\\/)?${escaped}(?:#[^)]*)?\\)`);
         if (!linkPattern.test(subdocSection)) {
           fail(category, `## 子文档 缺少对子文档的链接: ${subdocPath}`);
+        }
+      }
+    }
+    if (subdocSection) {
+      const featureDirPrefix = readmePath.slice(0, readmePath.lastIndexOf("/") + 1);
+      const subdocSet = new Set(subdocPaths);
+      for (const link of extractMarkdownLinks(subdocSection)) {
+        if (link.image) continue;
+        const rawTarget = parseLinkTarget(link.raw);
+        if (!rawTarget || rawTarget.startsWith("#")) continue;
+        if (/^[A-Za-z]:[\\/]/.test(rawTarget)) continue;
+        if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(rawTarget)) continue;
+        if (rawTarget.includes("\\")) continue;
+        const withoutFragment = rawTarget.split("#")[0].split("?")[0];
+        if (!withoutFragment || withoutFragment.startsWith("/")) continue;
+        let decoded;
+        try {
+          decoded = decodeURIComponent(withoutFragment);
+        } catch {
+          continue;
+        }
+        const resolved = path.resolve(path.dirname(path.join(root, ...readmePath.split("/"))), decoded);
+        if (!isInsideRoot(rootReal, resolved)) continue;
+        const rel = toPosix(path.relative(root, resolved));
+        if (!rel.startsWith(featureDirPrefix) || !subdocSet.has(rel)) {
+          fail(category, `## 子文档 链接了不属于本域子文档的文件: ${rawTarget}`);
         }
       }
     }
@@ -1209,11 +1414,16 @@ if (!fs.existsSync(agentsAbs)) {
     if (endIndex < startIndex) {
       fail("agents", "入口块结束标记位于开始标记之前");
     } else {
-      const block = agentsContent.slice(startIndex + START_MARKER.length, endIndex).trim();
+      const block = agentsContent
+        .slice(startIndex + START_MARKER.length, endIndex)
+        .replace(/\r\n/g, "\n")
+        .trim();
       if (!block) {
         fail("agents", "知识库入口块内容为空");
-      } else if (!block.includes(".agent/manifest.yaml")) {
-        fail("agents", "知识库入口块没有指向 .agent/manifest.yaml");
+      } else if (!block.includes(".agents/manifest.yaml")) {
+        fail("agents", "知识库入口块没有指向 .agents/manifest.yaml");
+      } else if (block !== AGENTS_BLOCK_BODY.replace(/\r\n/g, "\n").trim()) {
+        fail("agents", "知识库入口块与规范模板不一致，请运行 node validate-kb.mjs --print-agents-block 替换标记之间内容");
       }
     }
 
@@ -1316,7 +1526,7 @@ function reportChangedFeatures() {
       const changed = new Set(allChanged);
       for (const file of diffFor(info.baseline)) changed.add(file);
       const hits = [...changed].filter((file) =>
-        info.codePaths.some((code) => file === code || file.startsWith(code.endsWith("/") ? code : `${code}/`))
+        info.codePaths.some((code) => isPathInCodeScope(file, code))
       );
       files.push(...hits.sort());
       if (files.length === 0 && info.verified) {
@@ -1337,6 +1547,55 @@ function reportChangedFeatures() {
   }
   if (skippedVerified.length > 0) {
     console.log(`\n已跳过 ${skippedVerified.length} 个 verified 快照一致的业务域: ${skippedVerified.join(", ")}`);
+  }
+
+  const directSet = new Set(affected.map((item) => item.featureId));
+  const indirect = new Map();
+  for (const item of affected) {
+    const info = featureInfo.get(item.featureId);
+    if (!info) continue;
+    for (const relatedId of info.related) {
+      if (relatedId === item.featureId || directSet.has(relatedId)) continue;
+      if (!featureInfo.has(relatedId)) continue;
+      if (!indirect.has(relatedId)) indirect.set(relatedId, new Set());
+      indirect.get(relatedId).add(item.featureId);
+    }
+  }
+  console.log("\n间接受影响业务域（按 related 关联，需核对跨域规则）:");
+  if (indirect.size === 0) {
+    console.log("  无");
+  } else {
+    for (const [relatedId, sources] of [...indirect.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      console.log(`  - ${relatedId} ← ${[...sources].sort().join(", ")}`);
+    }
+  }
+
+  const uncovered = [];
+  if (hasGit) {
+    const changedExisting = new Set(untracked);
+    const baselines = new Set();
+    for (const info of featureInfo.values()) {
+      if (info.baseline) baselines.add(info.baseline);
+    }
+    for (const baseline of baselines) {
+      for (const file of diffFor(baseline)) changedExisting.add(file);
+    }
+    const allCodePaths = [...featureInfo.values()].flatMap((info) => info.codePaths);
+    for (const file of changedExisting) {
+      if (file.startsWith(".agents/") || !CODE_LINK_EXTENSIONS.test(file)) continue;
+      const abs = path.join(root, ...file.split("/"));
+      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      if (allCodePaths.some((codePath) => isPathInCodeScope(file, codePath))) continue;
+      uncovered.push(file);
+    }
+    uncovered.sort();
+  }
+  console.log("\n未归属任何业务域 code 范围的变更文件（如为新入口请评估补充）:");
+  if (uncovered.length === 0) {
+    console.log("  无");
+  } else {
+    for (const file of uncovered.slice(0, 20)) console.log(`    - ${file}`);
+    if (uncovered.length > 20) console.log(`    - ... 其余 ${uncovered.length - 20} 个文件`);
   }
 }
 
@@ -1363,9 +1622,9 @@ function applyMarkVerified() {
     targets.add(raw);
   }
   if (errors.length > 0) return;
-  const manifestRaw = fs.readFileSync(manifestAbs, "utf8");
-  const eol = manifestRaw.includes("\r\n") ? "\r\n" : "\n";
-  const rawLines = manifestRaw.replace(/^\uFEFF/, "").split(/\r?\n/);
+  const verificationRaw = fs.readFileSync(verificationAbs, "utf8");
+  const eol = verificationRaw.includes("\r\n") ? "\r\n" : "\n";
+  const rawLines = verificationRaw.replace(/^\uFEFF/, "").split(/\r?\n/);
   const lines = [...rawLines];
   let updated = 0;
   const canUpdateBaseline = hasGit && Boolean(gitHead);
@@ -1382,57 +1641,62 @@ function applyMarkVerified() {
       }
     }
     if (blockStart === -1) {
-      fail("mark-verified", `manifest 中找不到业务域块: ${target}`);
+      fail("mark-verified", `verification.yaml 中找不到业务域块: ${target}`);
       continue;
     }
-    let blockEnd = blockStart + 1;
-    while (blockEnd < lines.length && !/^  \S/.test(lines[blockEnd])) blockEnd++;
-    if (canUpdateBaseline) {
-      let baselineIndex = -1;
-      for (let k = blockStart + 1; k < blockEnd; k++) {
-        if (/^    baseline:/.test(lines[k])) {
-          baselineIndex = k;
-          break;
-        }
+    const findBlockEnd = () => {
+      let end = blockStart + 1;
+      while (end < lines.length && !/^  \S/.test(lines[end])) end++;
+      return end;
+    };
+    const findLine = (pattern) => {
+      const end = findBlockEnd();
+      for (let k = blockStart + 1; k < end; k++) {
+        if (pattern.test(lines[k])) return k;
       }
+      return -1;
+    };
+    if (canUpdateBaseline) {
+      let baselineIndex = findLine(/^    baseline:/);
       if (baselineIndex !== -1) {
         lines[baselineIndex] = `    baseline: ${gitHead}`;
       } else {
-        let insertAt = blockEnd;
+        let insertAt = findBlockEnd();
         while (insertAt > blockStart + 1 && lines[insertAt - 1].trim() === "") insertAt--;
         lines.splice(insertAt, 0, `    baseline: ${gitHead}`);
-        blockEnd++;
+      }
+      if (gitBranch) {
+        baselineIndex = findLine(/^    baseline:/);
+        const branchIndex = findLine(/^    baseline_branch:/);
+        if (branchIndex !== -1) {
+          lines[branchIndex] = `    baseline_branch: ${gitBranch}`;
+        } else if (baselineIndex !== -1) {
+          lines.splice(baselineIndex + 1, 0, `    baseline_branch: ${gitBranch}`);
+        }
       }
     }
-    let verifiedIndex = -1;
-    for (let k = blockStart + 1; k < blockEnd; k++) {
-      if (/^    verified:/.test(lines[k])) {
-        verifiedIndex = k;
-        break;
-      }
-    }
+    const verifiedIndex = findLine(/^    verified:/);
     if (verifiedIndex !== -1) {
       lines[verifiedIndex] = `    verified: ${snapshot}`;
     } else {
-      let baselineIndex = -1;
-      for (let k = blockStart + 1; k < blockEnd; k++) {
-        if (/^    baseline:/.test(lines[k])) {
-          baselineIndex = k;
-          break;
-        }
-      }
-      const insertAt = baselineIndex !== -1 ? baselineIndex + 1 : blockEnd;
+      const baselineIndex = findLine(/^    baseline:/);
+      const branchIndex = findLine(/^    baseline_branch:/);
+      const insertAt =
+        branchIndex !== -1 ? branchIndex + 1 : baselineIndex !== -1 ? baselineIndex + 1 : findBlockEnd();
       lines.splice(insertAt, 0, `    verified: ${snapshot}`);
     }
     updated++;
   }
   if (updated > 0) {
-    fs.writeFileSync(manifestAbs, lines.join(eol), "utf8");
+    fs.writeFileSync(verificationAbs, lines.join(eol), "utf8");
   }
   if (canUpdateBaseline) {
-    console.log(`\n已更新 ${updated} 个业务域的 baseline 为 ${gitHead.slice(0, 8)}，并记录代码快照校验值`);
+    const branchInfo = gitBranch ? `、baseline_branch 为 ${gitBranch}` : "";
+    console.log(
+      `\n已更新 verification.yaml 中 ${updated} 个业务域的 baseline 为 ${gitHead.slice(0, 8)}${branchInfo}，并记录代码快照校验值`
+    );
   } else {
-    console.log(`\n已记录 ${updated} 个业务域的代码快照校验值（当前目录不是可用的 git 仓库，未更新 baseline）`);
+    console.log(`\n已记录 verification.yaml 中 ${updated} 个业务域的 code 快照校验值（当前目录不是可用的 git 仓库，未更新 baseline）`);
   }
 }
 
