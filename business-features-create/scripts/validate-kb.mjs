@@ -4,16 +4,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 
 const START_MARKER = "<!-- business-features-create:start -->";
 const END_MARKER = "<!-- business-features-create:end -->";
 const README_SINGLE_SECTIONS = [
   "业务概览",
-  "角色与权限",
-  "业务对象与状态",
   "核心流程",
   "业务规则",
-  "接口与数据契约",
   "代码导航",
   "跨域关系与关键约束",
   "边界与易错点",
@@ -21,8 +19,6 @@ const README_SINGLE_SECTIONS = [
 ];
 const README_PARENT_SECTIONS = [
   "业务概览",
-  "角色与权限",
-  "业务对象与状态",
   "核心流程",
   "子文档",
   "代码导航",
@@ -33,12 +29,16 @@ const README_PARENT_SECTIONS = [
 const SUBDOC_SECTIONS = [
   "核心流程",
   "业务规则",
-  "接口与数据契约",
   "代码导航",
   "边界与易错点",
   "待确认 / 当前目录代码未体现",
 ];
-const ALL_KNOWN_SECTIONS = [...new Set([...README_SINGLE_SECTIONS, ...README_PARENT_SECTIONS, ...SUBDOC_SECTIONS])];
+const OPTIONAL_SECTIONS = ["角色与权限", "业务对象与状态", "接口与数据契约"];
+const ALL_KNOWN_SECTIONS = [...new Set([...README_SINGLE_SECTIONS, ...README_PARENT_SECTIONS, ...SUBDOC_SECTIONS, ...OPTIONAL_SECTIONS])];
+const IGNORED_DIRS = new Set(["node_modules", "target", "dist", "build", ".git", ".idea"]);
+const MIN_README_LINES = 40;
+const MIN_SUBDOC_LINES = 30;
+const MAX_DOC_LINES = 140;
 
 const errors = [];
 const warnings = [];
@@ -61,26 +61,79 @@ function toPosix(filePath) {
   return filePath.split(path.sep).join("/");
 }
 
+function canonicalRealPath(targetPath) {
+  const abs = path.resolve(targetPath);
+  try {
+    return fs.realpathSync.native ? fs.realpathSync.native(abs) : fs.realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function samePath(a, b) {
+  const left = canonicalRealPath(a);
+  const right = canonicalRealPath(b);
+  if (process.platform === "win32") {
+    return left.toLowerCase() === right.toLowerCase();
+  }
+  return left === right;
+}
+
+function findRootUpward(startDir) {
+  let current = path.resolve(startDir);
+  while (true) {
+    if (fs.existsSync(path.join(current, ".agent", "manifest.yaml"))) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+const USAGE =
+  "用法: node validate-kb.mjs [--root <仓库根目录>] [--changed] [--mark-verified <feature-id|all|工程/*>] [--verbose]";
+
 function collectArgs() {
   const args = process.argv.slice(2);
   let rootArg = null;
+  let changed = false;
+  let verbose = false;
+  const markVerified = [];
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--root") {
       rootArg = args[++i];
       if (!rootArg) {
-        console.error("用法: node validate-kb.mjs [--root <仓库根目录>]");
+        console.error(USAGE);
         process.exit(2);
       }
+    } else if (args[i] === "--changed") {
+      changed = true;
+    } else if (args[i] === "--verbose") {
+      verbose = true;
+    } else if (args[i] === "--mark-verified") {
+      const value = args[++i];
+      if (!value) {
+        console.error(USAGE);
+        process.exit(2);
+      }
+      markVerified.push(...value.split(",").map((item) => item.trim()).filter(Boolean));
     } else if (args[i] === "--help" || args[i] === "-h") {
-      console.log("用法: node validate-kb.mjs [--root <仓库根目录>]");
+      console.log(USAGE);
       process.exit(0);
     } else {
       console.error(`未知参数: ${args[i]}`);
-      console.error("用法: node validate-kb.mjs [--root <仓库根目录>]");
+      console.error(USAGE);
       process.exit(2);
     }
   }
-  return rootArg ? path.resolve(rootArg) : process.cwd();
+  let root;
+  if (rootArg) {
+    root = path.resolve(rootArg);
+  } else {
+    // 默认从当前目录向上寻找 .agent/manifest.yaml，避免在子目录执行时找不到知识库
+    const discovered = findRootUpward(process.cwd());
+    root = discovered || process.cwd();
+  }
+  return { root, changed, verbose, markVerified };
 }
 
 // ---------- 受限 YAML 解析器 ----------
@@ -224,7 +277,7 @@ function parseYaml(text) {
         throw new Error(`${tokenInfo(token)}缩进不一致`);
       }
       if (token.content === "-" || token.content.startsWith("- ")) break;
-      const match = /^([A-Za-z0-9_.-]+):(?:\s*(.*))?$/.exec(token.content);
+      const match = /^([A-Za-z0-9_.\-\/]+):(?:\s*(.*))?$/.exec(token.content);
       if (!match) {
         throw new Error(`${tokenInfo(token)}无法解析映射行: ${token.content}`);
       }
@@ -387,6 +440,88 @@ function listMarkdownFiles(dir) {
   return result;
 }
 
+function findNestedAgentManifests(rootReal) {
+  const result = [];
+  const rootAgentAbs = path.join(rootReal, ".agent");
+  const stack = [rootReal];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (!entry.isDirectory() || IGNORED_DIRS.has(entry.name)) continue;
+      const full = path.join(current, entry.name);
+      if (entry.name === ".agent") {
+        if (path.resolve(full) !== path.resolve(rootAgentAbs) && fs.existsSync(path.join(full, "manifest.yaml"))) {
+          result.push(toPosix(path.relative(rootReal, path.join(full, "manifest.yaml"))));
+        }
+        continue;
+      }
+      stack.push(full);
+    }
+  }
+  return result.sort();
+}
+
+function collectCodeFiles(absPath, rootReal, files) {
+  let stat;
+  try {
+    stat = fs.statSync(absPath);
+  } catch {
+    return;
+  }
+  if (stat.isFile()) {
+    files.push(absPath);
+    return;
+  }
+  if (!stat.isDirectory()) return;
+  const stack = [absPath];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory()) {
+        if (IGNORED_DIRS.has(entry.name)) continue;
+        stack.push(path.join(current, entry.name));
+      } else if (entry.isFile()) {
+        files.push(path.join(current, entry.name));
+      }
+    }
+  }
+}
+
+function computeCodeSnapshot(codePaths, rootReal) {
+  const files = [];
+  for (const codePath of codePaths) {
+    collectCodeFiles(path.join(rootReal, ...codePath.split("/")), rootReal, files);
+  }
+  const unique = [...new Set(files.map((file) => path.resolve(file)))];
+  const relativeFiles = unique
+    .map((abs) => ({ abs, rel: toPosix(path.relative(rootReal, abs)) }))
+    .sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  const hash = createHash("sha256");
+  for (const item of relativeFiles) {
+    hash.update(item.rel, "utf8");
+    hash.update("\0");
+    try {
+      hash.update(fs.readFileSync(item.abs));
+    } catch {
+      // 读不到的文件不参与内容哈希，只保留路径，避免因权限问题中断校验
+    }
+    hash.update("\0");
+  }
+  return `sha256:${hash.digest("hex")}`;
+}
+
 function hasMarkdownTable(content) {
   return content
     .split(/\r?\n/)
@@ -409,8 +544,115 @@ function lineNumberOf(content, index) {
   return content.slice(0, index).split(/\r?\n/).length;
 }
 
+// ---------- 符号与工程发现辅助 ----------
+function isSimpleSymbolToken(token) {
+  if (!token || token.length < 3) return false;
+  if (!/^[A-Za-z_][A-Za-z0-9_.]*$/.test(token)) return false;
+  return true;
+}
+
+const symbolFileCache = new Map();
+function readTextFile(abs) {
+  if (!symbolFileCache.has(abs)) {
+    let text = "";
+    try {
+      text = fs.readFileSync(abs, "utf8");
+    } catch {
+      text = "";
+    }
+    symbolFileCache.set(abs, text);
+  }
+  return symbolFileCache.get(abs);
+}
+
+function symbolExistsInDir(dirAbs, symbol) {
+  const stack = [dirAbs];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (["node_modules", "target", "dist", "build", ".git"].includes(entry.name)) continue;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (entry.isFile() && /\.(java|ts|tsx|js|jsx|vue|xml|properties|json)$/.test(entry.name)) {
+        if (readTextFile(full).includes(symbol)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function checkReferencedSymbols(content, docAbs, rootReal, category) {
+  const pattern = /\]\(([^)\n]+)\)（([^）\n]*)）/g;
+  let match;
+  let checked = 0;
+  while ((match = pattern.exec(content)) !== null) {
+    const rawTarget = match[1];
+    const paren = match[2];
+    const tokens = [...paren.matchAll(/`([^`]+)`/g)].map((m) => m[1].trim());
+    if (tokens.length === 0) continue;
+    const target = parseLinkTarget(rawTarget);
+    if (!target || target.startsWith("#")) continue;
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:/.test(target)) continue;
+    const withoutFragment = target.split("#")[0].split("?")[0];
+    if (!withoutFragment) continue;
+    let decoded;
+    try {
+      decoded = decodeURIComponent(withoutFragment);
+    } catch {
+      continue;
+    }
+    const resolved = path.resolve(path.dirname(docAbs), decoded);
+    if (!isInsideRoot(rootReal, resolved) || !fs.existsSync(resolved)) continue;
+    const stat = fs.statSync(resolved);
+    for (const token of tokens) {
+      if (!isSimpleSymbolToken(token)) continue;
+      checked++;
+      const candidates = [token];
+      if (token.includes(".")) {
+        const tail = token.split(".").filter(Boolean).pop();
+        if (tail && tail !== token) candidates.push(tail);
+      }
+      const found =
+        stat.isFile()
+          ? candidates.some((candidate) => readTextFile(resolved).includes(candidate))
+          : candidates.some((candidate) => symbolExistsInDir(resolved, candidate));
+      if (!found) {
+        fail(category, `链接后的符号在目标中不存在: ${token}（${target}）`);
+      }
+    }
+  }
+  return checked;
+}
+
+function discoverProjectDirs(rootReal) {
+  const markers = ["pom.xml", "package.json", "pyproject.toml", "go.mod", "Cargo.toml", "build.gradle", "settings.gradle"];
+  const hasMarker = (dir) => markers.some((marker) => fs.existsSync(path.join(dir, marker)));
+  if (hasMarker(rootReal)) return ["."];
+  const result = [];
+  let entries;
+  try {
+    entries = fs.readdirSync(rootReal, { withFileTypes: true });
+  } catch {
+    return result;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (["node_modules", "target", "dist", "build", ".git", ".idea"].includes(entry.name)) continue;
+    if (hasMarker(path.join(rootReal, entry.name))) result.push(entry.name);
+  }
+  return result.sort();
+}
+
 // ---------- 主流程 ----------
-const root = collectArgs();
+const cli = collectArgs();
+const root = cli.root;
 if (!fs.existsSync(root) || !fs.statSync(root).isDirectory()) {
   console.error(`根目录不存在: ${root}`);
   process.exit(2);
@@ -444,6 +686,45 @@ if (String(manifest.version ?? "") !== "1") {
 if (manifest.language !== undefined && !isNonEmptyString(manifest.language)) {
   fail("manifest", "language 必须是非空字符串");
 }
+
+// projects 声明：存在则使用多工程布局 .agent/features/<工程>/<业务域>/，省略则使用单工程布局 .agent/features/<业务域>/
+let multiProject = false;
+const projects = new Map();
+if (manifest.projects !== undefined && manifest.projects !== null) {
+  if (!isPlainObject(manifest.projects) || Object.keys(manifest.projects).length === 0) {
+    fail("manifest", "projects 必须是非空映射");
+  } else {
+    multiProject = true;
+    for (const [projectDir, info] of Object.entries(manifest.projects)) {
+      const category = `project:${projectDir}`;
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(projectDir) || projectDir.includes("..")) {
+        fail(category, "工程目录名只能包含字母、数字、点、下划线和连字符，且不能包含 ..");
+        continue;
+      }
+      if (!isPlainObject(info)) {
+        fail(category, "工程配置必须是映射");
+        continue;
+      }
+      if (!isNonEmptyString(info.title)) fail(category, "title 必须是非空字符串");
+      const projectAbs = path.join(root, projectDir);
+      if (!fs.existsSync(projectAbs) || !fs.statSync(projectAbs).isDirectory()) {
+        fail(category, `工程目录不存在: ${projectDir}`);
+        continue;
+      }
+      try {
+        if (!isInsideRoot(rootReal, fs.realpathSync(projectAbs))) {
+          fail(category, `工程目录经符号链接指向仓库外: ${projectDir}`);
+          continue;
+        }
+      } catch {
+        fail(category, `工程目录无法解析: ${projectDir}`);
+        continue;
+      }
+      projects.set(projectDir, info);
+    }
+  }
+}
+
 if (!isPlainObject(manifest.features) || Object.keys(manifest.features).length === 0) {
   fail("manifest", "features 必须是非空映射");
   finish();
@@ -451,6 +732,33 @@ if (!isPlainObject(manifest.features) || Object.keys(manifest.features).length =
 
 const featureIds = Object.keys(manifest.features);
 const featureIdSet = new Set(featureIds);
+
+function parseFeatureKey(rawKey) {
+  if (rawKey.includes("/")) {
+    if (!multiProject) {
+      return { error: "单工程布局的 feature id 不能包含 /；多工程布局请先声明 projects" };
+    }
+    const parts = rawKey.split("/");
+    if (parts.length !== 2) {
+      return { error: "多工程 feature key 必须是 <工程目录>/<业务域 id>" };
+    }
+    const [project, id] = parts;
+    if (!projects.has(project)) {
+      return { error: `feature 引用了未在 projects 中声明的工程: ${project}` };
+    }
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(id)) {
+      return { error: "业务域 id 必须是小写字母、数字和连字符" };
+    }
+    return { project, id };
+  }
+  if (multiProject) {
+    return { error: "多工程布局的 feature key 必须是 <工程目录>/<业务域 id>" };
+  }
+  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(rawKey)) {
+    return { error: "feature id 必须是小写字母、数字和连字符" };
+  }
+  return { project: null, id: rawKey };
+}
 const registeredDocs = new Map(); // 仓库相对路径 -> feature id
 const readmeByFeature = new Map();
 const featureInfo = new Map();
@@ -470,9 +778,32 @@ try {
     })
       .toString()
       .trim();
+    try {
+      const gitTop = execFileSync("git", ["-C", root, "rev-parse", "--show-toplevel"], {
+        stdio: ["ignore", "pipe", "ignore"],
+      })
+        .toString()
+        .trim();
+      if (gitTop) {
+        const gitTopResolved = canonicalRealPath(gitTop);
+        if (!samePath(rootReal, gitTopResolved)) {
+          fail(
+            "layout",
+            `知识库根目录不是 git 顶层目录：根目录=${toPosix(rootReal)}，git 顶层=${toPosix(gitTopResolved)}；请把 .agent 和 AGENTS.md 放在仓库根目录`
+          );
+        }
+      }
+    } catch {
+      // --show-toplevel 失败时保留原有检测结果，避免非标准 git 环境误报
+    }
   }
 } catch {
   hasGit = false;
+}
+
+const nestedManifests = findNestedAgentManifests(rootReal);
+for (const nested of nestedManifests) {
+  fail("layout", `发现重复知识库（子目录 .agent/manifest.yaml）: ${nested}；整个仓库只能在根目录保留一份 .agent`);
 }
 
 function checkBaselineCommit(featureId, baseline) {
@@ -494,16 +825,52 @@ for (const featureId of featureIds) {
   const feature = manifest.features[featureId];
   const category = `feature:${featureId}`;
 
-  if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(featureId)) {
-    fail(category, "feature id 必须是小写字母、数字和连字符");
+  const parsedKey = parseFeatureKey(featureId);
+  if (parsedKey.error) {
+    fail(category, parsedKey.error);
+    continue;
   }
+  const featureProject = parsedKey.project;
+  const featureShortId = parsedKey.id;
+
   if (!isPlainObject(feature)) {
     fail(category, "配置必须是映射");
     continue;
   }
 
+  if (multiProject) {
+    if (!isNonEmptyString(feature.project)) {
+      fail(category, `project 必须填写且等于 ${featureProject}`);
+    } else if (feature.project !== featureProject) {
+      fail(category, `project 必须与 feature key 前缀一致: ${featureProject}`);
+    }
+  } else if (feature.project !== undefined && feature.project !== null && feature.project !== "") {
+    fail(category, "单工程布局不需要 project 字段；如需多工程布局请声明 projects");
+  }
+
   if (!isNonEmptyString(feature.title)) fail(category, "title 必须是非空字符串");
   if (!isNonEmptyString(feature.summary)) fail(category, "summary 必须是非空字符串");
+  if (feature.when_to_read !== undefined && feature.when_to_read !== null) {
+    if (!isNonEmptyString(feature.when_to_read)) fail(category, "when_to_read 必须是非空字符串");
+  }
+  if (feature.keywords !== undefined && feature.keywords !== null) {
+    if (!Array.isArray(feature.keywords) || feature.keywords.length === 0) {
+      fail(category, "keywords 必须是非空列表");
+    } else {
+      feature.keywords.forEach((keyword, index) => {
+        if (!isNonEmptyString(keyword)) fail(category, `keywords[${index}] 必须是非空字符串`);
+      });
+    }
+  }
+  if (feature.verified !== undefined && feature.verified !== null && feature.verified !== "") {
+    if (!isNonEmptyString(feature.verified) || !/^sha256:[0-9a-f]{64}$/.test(feature.verified)) {
+      fail(category, `verified 必须是 validate-kb.mjs 写入的 sha256 快照校验值: ${JSON.stringify(feature.verified)}`);
+    }
+  }
+
+  const docsPrefix = multiProject
+    ? `.agent/features/${featureProject}/${featureShortId}/`
+    : `.agent/features/${featureShortId}/`;
 
   // docs
   const docs = [];
@@ -528,7 +895,7 @@ for (const featureId of featureIds) {
         fail(category, `${label} 必须是 .md 文档: ${normalized}`);
         return;
       }
-      const prefix = `.agent/features/${featureId}/`;
+      const prefix = docsPrefix;
       if (!normalized.startsWith(prefix)) {
         fail(category, `${label} 必须位于 ${prefix} 下: ${normalized}`);
         return;
@@ -546,7 +913,7 @@ for (const featureId of featureIds) {
       docs.push(normalized);
     });
 
-    const expectedReadme = `.agent/features/${featureId}/README.md`;
+    const expectedReadme = `${docsPrefix}README.md`;
     if (!seenInFeature.has(expectedReadme)) {
       fail(category, `docs 必须包含 ${expectedReadme}`);
     } else {
@@ -607,16 +974,18 @@ for (const featureId of featureIds) {
           fail(category, `related[${index}] 必须是 feature id 字符串`);
           return;
         }
-        if (item === featureId) {
+        // 多工程布局允许同工程简写，统一转换为 <工程>/<业务域>
+        const canonical = item.includes("/") || !featureProject ? item : `${featureProject}/${item}`;
+        if (canonical === featureId) {
           fail(category, "related 不能包含自身");
           return;
         }
-        if (seenRelated.has(item)) {
-          warn(category, `related 重复项: ${item}`);
+        if (seenRelated.has(canonical)) {
+          warn(category, `related 重复项: ${canonical}`);
           return;
         }
-        seenRelated.add(item);
-        related.push(item);
+        seenRelated.add(canonical);
+        related.push(canonical);
       });
     }
   }
@@ -634,7 +1003,27 @@ for (const featureId of featureIds) {
     warn(category, "未设置 baseline，自动增量检测会降级");
   }
 
-  featureInfo.set(featureId, { docs, codePaths, related, baseline });
+  featureInfo.set(featureId, {
+    docs,
+    codePaths,
+    related,
+    baseline,
+    verified: isNonEmptyString(feature.verified) ? feature.verified : null,
+  });
+}
+
+// 工程目录声明检查
+const discoveredProjects = discoverProjectDirs(rootReal);
+if (multiProject) {
+  const declared = new Set(projects.keys());
+  for (const dir of discoveredProjects) {
+    if (dir === ".") continue;
+    if (!declared.has(dir)) {
+      warn("projects", `发现未在 manifest.projects 声明的工程目录: ${dir}`);
+    }
+  }
+} else if (discoveredProjects.length > 1) {
+  warn("projects", `检测到多个工程目录（${discoveredProjects.join(", ")}）但 manifest 未声明 projects，请确认布局`);
 }
 
 // related 引用是否存在
@@ -644,6 +1033,18 @@ for (const featureId of featureIds) {
   for (const relatedId of info.related) {
     if (!featureIdSet.has(relatedId)) {
       fail(`feature:${featureId}`, `related 指向不存在的业务域: ${relatedId}`);
+    }
+  }
+}
+
+// 运行架构专题与业务域应双向关联，便于从业务域文档入口发现专题
+for (const runtimeId of featureIds.filter((id) => id === "runtime-architecture" || id.endsWith("/runtime-architecture"))) {
+  const runtimeInfo = featureInfo.get(runtimeId);
+  if (!runtimeInfo) continue;
+  for (const relatedId of runtimeInfo.related) {
+    const relatedInfo = featureInfo.get(relatedId);
+    if (relatedInfo && !relatedInfo.related.includes(runtimeId)) {
+      warn(`feature:${relatedId}`, `已出现在 ${runtimeId} 的 related 中，但自身 related 未反向包含 ${runtimeId}`);
     }
   }
 }
@@ -671,6 +1072,8 @@ for (const [relativePosix, featureId] of registeredDocs.entries()) {
 
   const category = `doc:${relativePosix}`;
   stats.localLinks += checkLinksInContent(content, abs, rootReal, category);
+  const symbolCount = checkReferencedSymbols(content, abs, rootReal, category);
+  if (cli.verbose) console.log(`[symbols] ${relativePosix}: 检查 ${symbolCount} 个符号`);
 
   if (!/^#\s+\S/m.test(content)) {
     fail(category, "缺少 H1 标题");
@@ -695,13 +1098,37 @@ for (const [relativePosix, featureId] of registeredDocs.entries()) {
     requiredSections = README_SINGLE_SECTIONS;
   }
 
+  const lineCount = content.split(/\r?\n/).length;
+  const minLines = isReadme ? MIN_README_LINES : MIN_SUBDOC_LINES;
+  if (lineCount < minLines) {
+    warn(category, `文档篇幅较短（${lineCount} 行，建议不少于 ${minLines} 行）`);
+  }
+  if (lineCount > MAX_DOC_LINES) {
+    warn(category, `文档篇幅过长（${lineCount} 行，建议拆分或精简到约 ${MAX_DOC_LINES} 行以内）`);
+  }
+  const pendingSection = sections.get("待确认 / 当前目录代码未体现");
+  if (pendingSection) {
+    const pendingCount = (pendingSection.match(/^- /gm) || []).length;
+    if (pendingCount > 5) {
+      warn(category, `待确认项较多（${pendingCount} 条），建议确认或拆分`);
+    }
+  }
+
+  const checkedSections = new Set();
   for (const required of requiredSections) {
+    checkedSections.add(required);
     if (!sections.has(required)) {
       fail(category, `缺少必备章节: ## ${required}`);
       continue;
     }
     if (!sections.get(required).trim()) {
       fail(category, `章节内容为空: ## ${required}`);
+    }
+  }
+  for (const sectionName of ALL_KNOWN_SECTIONS) {
+    if (checkedSections.has(sectionName)) continue;
+    if (sections.has(sectionName) && !sections.get(sectionName).trim()) {
+      fail(category, `章节内容为空: ## ${sectionName}（不适用请直接省略该章节）`);
     }
   }
 
@@ -787,6 +1214,219 @@ if (!fs.existsSync(agentsAbs)) {
   }
   if (!/^##[ \t]+关键规则[ \t]*$/m.test(agentsContent)) {
     warn("agents", "缺少“## 关键规则”章节（已有 AGENTS.md 可由人维护，不强制）");
+  }
+}
+
+// 运行架构专题入口检查
+const runtimeArchitectureFeatures = featureIds.filter(
+  (id) => id === "runtime-architecture" || id.endsWith("/runtime-architecture")
+);
+if (runtimeArchitectureFeatures.length > 0) {
+  const agentsCheckAbs = path.join(root, "AGENTS.md");
+  if (fs.existsSync(agentsCheckAbs)) {
+    const agentsCheckContent = fs.readFileSync(agentsCheckAbs, "utf8");
+    if (!agentsCheckContent.includes("runtime-architecture")) {
+      warn(
+        "agents",
+        `存在运行架构专题（${runtimeArchitectureFeatures.join(", ")}）但 AGENTS.md 未提及专题入口`
+      );
+    }
+  }
+}
+
+function reportChangedFeatures() {
+  const affected = [];
+  const untracked = [];
+  if (hasGit) {
+    untracked.push(
+      ...execFileSync("git", ["-C", root, "ls-files", "--others", "--exclude-standard"], {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      })
+        .split(/\r?\n/)
+        .filter(Boolean)
+        .map(toPosix)
+    );
+  }
+  const diffByBaseline = new Map();
+  const diffFor = (baseline) => {
+    if (!baseline) return [];
+    if (!diffByBaseline.has(baseline)) {
+      try {
+        const text = execFileSync("git", ["-C", root, "diff", "--name-only", baseline], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "ignore"],
+        });
+        diffByBaseline.set(
+          baseline,
+          text
+            .split(/\r?\n/)
+            .filter(Boolean)
+            .map(toPosix)
+        );
+      } catch {
+        diffByBaseline.set(baseline, []);
+      }
+    }
+    return diffByBaseline.get(baseline);
+  };
+  const allChanged = new Set(untracked);
+  const snapshotByFeature = new Map();
+  const snapshotFor = (featureId, info) => {
+    if (!snapshotByFeature.has(featureId)) {
+      snapshotByFeature.set(featureId, computeCodeSnapshot(info.codePaths, rootReal));
+    }
+    return snapshotByFeature.get(featureId);
+  };
+  const skippedVerified = [];
+  for (const featureId of featureIds) {
+    const info = featureInfo.get(featureId);
+    if (!info) continue;
+    const currentSnapshot = snapshotFor(featureId, info);
+    if (info.verified && info.verified === currentSnapshot) {
+      skippedVerified.push(featureId);
+      continue;
+    }
+    const files = [];
+    if (!hasGit) {
+      if (info.verified) {
+        files.push("(代码内容已相对上次核对快照变化)");
+      } else {
+        files.push("(当前目录不是可用的 git 仓库且无 verified 快照，需要结构巡检)");
+      }
+    } else if (!info.baseline) {
+      files.push("(无有效 baseline，需要结构巡检)");
+      if (info.verified) files.push("(代码内容已相对上次核对快照变化)");
+    } else {
+      const changed = new Set(allChanged);
+      for (const file of diffFor(info.baseline)) changed.add(file);
+      const hits = [...changed].filter((file) =>
+        info.codePaths.some((code) => file === code || file.startsWith(code.endsWith("/") ? code : `${code}/`))
+      );
+      files.push(...hits.sort());
+      if (files.length === 0 && info.verified) {
+        files.push("(代码内容已相对上次核对快照变化，但未在 git 差异中定位到具体文件)");
+      }
+    }
+    if (files.length > 0) affected.push({ featureId, files });
+  }
+  console.log("\n受影响业务域:");
+  if (affected.length === 0) {
+    console.log("  无");
+  } else {
+    for (const item of affected) {
+      console.log(`  ${item.featureId}:`);
+      for (const file of item.files.slice(0, 20)) console.log(`    - ${file}`);
+      if (item.files.length > 20) console.log(`    - ... 其余 ${item.files.length - 20} 个文件`);
+    }
+  }
+  if (skippedVerified.length > 0) {
+    console.log(`\n已跳过 ${skippedVerified.length} 个 verified 快照一致的业务域: ${skippedVerified.join(", ")}`);
+  }
+}
+
+function applyMarkVerified() {
+  const targets = new Set();
+  for (const raw of cli.markVerified) {
+    if (raw === "all" || raw === "*") {
+      for (const id of featureIds) targets.add(id);
+      continue;
+    }
+    if (raw.endsWith("/*")) {
+      const prefix = raw.slice(0, -1);
+      const matched = featureIds.filter((id) => id.startsWith(prefix));
+      if (matched.length === 0) {
+        fail("mark-verified", `没有匹配 ${raw} 的业务域`);
+      }
+      for (const id of matched) targets.add(id);
+      continue;
+    }
+    if (!featureIdSet.has(raw)) {
+      fail("mark-verified", `未知业务域: ${raw}`);
+      continue;
+    }
+    targets.add(raw);
+  }
+  if (errors.length > 0) return;
+  const manifestRaw = fs.readFileSync(manifestAbs, "utf8");
+  const eol = manifestRaw.includes("\r\n") ? "\r\n" : "\n";
+  const rawLines = manifestRaw.replace(/^\uFEFF/, "").split(/\r?\n/);
+  const lines = [...rawLines];
+  let updated = 0;
+  const canUpdateBaseline = hasGit && Boolean(gitHead);
+  for (const target of targets) {
+    const info = featureInfo.get(target);
+    if (!info) continue;
+    const snapshot = computeCodeSnapshot(info.codePaths, rootReal);
+    let blockStart = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const match = lines[i].match(/^  ([^:\s]+):$/);
+      if (match && match[1] === target) {
+        blockStart = i;
+        break;
+      }
+    }
+    if (blockStart === -1) {
+      fail("mark-verified", `manifest 中找不到业务域块: ${target}`);
+      continue;
+    }
+    let blockEnd = blockStart + 1;
+    while (blockEnd < lines.length && !/^  \S/.test(lines[blockEnd])) blockEnd++;
+    if (canUpdateBaseline) {
+      let baselineIndex = -1;
+      for (let k = blockStart + 1; k < blockEnd; k++) {
+        if (/^    baseline:/.test(lines[k])) {
+          baselineIndex = k;
+          break;
+        }
+      }
+      if (baselineIndex !== -1) {
+        lines[baselineIndex] = `    baseline: ${gitHead}`;
+      } else {
+        let insertAt = blockEnd;
+        while (insertAt > blockStart + 1 && lines[insertAt - 1].trim() === "") insertAt--;
+        lines.splice(insertAt, 0, `    baseline: ${gitHead}`);
+        blockEnd++;
+      }
+    }
+    let verifiedIndex = -1;
+    for (let k = blockStart + 1; k < blockEnd; k++) {
+      if (/^    verified:/.test(lines[k])) {
+        verifiedIndex = k;
+        break;
+      }
+    }
+    if (verifiedIndex !== -1) {
+      lines[verifiedIndex] = `    verified: ${snapshot}`;
+    } else {
+      let baselineIndex = -1;
+      for (let k = blockStart + 1; k < blockEnd; k++) {
+        if (/^    baseline:/.test(lines[k])) {
+          baselineIndex = k;
+          break;
+        }
+      }
+      const insertAt = baselineIndex !== -1 ? baselineIndex + 1 : blockEnd;
+      lines.splice(insertAt, 0, `    verified: ${snapshot}`);
+    }
+    updated++;
+  }
+  if (updated > 0) {
+    fs.writeFileSync(manifestAbs, lines.join(eol), "utf8");
+  }
+  if (canUpdateBaseline) {
+    console.log(`\n已更新 ${updated} 个业务域的 baseline 为 ${gitHead.slice(0, 8)}，并记录代码快照校验值`);
+  } else {
+    console.log(`\n已记录 ${updated} 个业务域的代码快照校验值（当前目录不是可用的 git 仓库，未更新 baseline）`);
+  }
+}
+
+if (cli.changed) reportChangedFeatures();
+if (cli.markVerified.length > 0) {
+  if (errors.length > 0) {
+    console.log("\n存在校验错误，跳过 baseline 更新");
+  } else {
+    applyMarkVerified();
   }
 }
 
