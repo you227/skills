@@ -7,12 +7,38 @@ import { execFileSync } from "node:child_process";
 
 const START_MARKER = "<!-- business-features-create:start -->";
 const END_MARKER = "<!-- business-features-create:end -->";
-const REQUIRED_SECTIONS = [
+const README_SINGLE_SECTIONS = [
+  "业务概览",
+  "角色与权限",
+  "业务对象与状态",
+  "核心流程",
   "业务规则",
+  "接口与数据契约",
   "代码导航",
   "跨域关系与关键约束",
+  "边界与易错点",
   "待确认 / 当前目录代码未体现",
 ];
+const README_PARENT_SECTIONS = [
+  "业务概览",
+  "角色与权限",
+  "业务对象与状态",
+  "核心流程",
+  "子文档",
+  "代码导航",
+  "跨域关系与关键约束",
+  "边界与易错点",
+  "待确认 / 当前目录代码未体现",
+];
+const SUBDOC_SECTIONS = [
+  "核心流程",
+  "业务规则",
+  "接口与数据契约",
+  "代码导航",
+  "边界与易错点",
+  "待确认 / 当前目录代码未体现",
+];
+const ALL_KNOWN_SECTIONS = [...new Set([...README_SINGLE_SECTIONS, ...README_PARENT_SECTIONS, ...SUBDOC_SECTIONS])];
 
 const errors = [];
 const warnings = [];
@@ -361,6 +387,12 @@ function listMarkdownFiles(dir) {
   return result;
 }
 
+function hasMarkdownTable(content) {
+  return content
+    .split(/\r?\n/)
+    .some((line) => line.trim().startsWith("|") && line.includes("|"));
+}
+
 function extractSections(content) {
   const sections = new Map();
   const matches = [...content.matchAll(/^##[ \t]+(.+?)[ \t]*$/gm)];
@@ -643,19 +675,27 @@ for (const [relativePosix, featureId] of registeredDocs.entries()) {
   if (!/^#\s+\S/m.test(content)) {
     fail(category, "缺少 H1 标题");
   }
-
-  const isReadme = readmeByFeature.get(featureId) === relativePosix;
-  if (!isReadme) {
-    stats.subdocs++;
-    continue;
-  }
-
   if (!/^>\s+\S/m.test(content)) {
     fail(category, "缺少非空的一行定位引用（> ...）");
   }
 
+  const isReadme = readmeByFeature.get(featureId) === relativePosix;
+  const info = featureInfo.get(featureId);
+  const readmePath = readmeByFeature.get(featureId);
+  const subdocPaths = info ? info.docs.filter((docPath) => docPath !== readmePath) : [];
   const sections = extractSections(content);
-  for (const required of REQUIRED_SECTIONS) {
+
+  let requiredSections;
+  if (!isReadme) {
+    stats.subdocs++;
+    requiredSections = SUBDOC_SECTIONS;
+  } else if (subdocPaths.length > 0) {
+    requiredSections = README_PARENT_SECTIONS;
+  } else {
+    requiredSections = README_SINGLE_SECTIONS;
+  }
+
+  for (const required of requiredSections) {
     if (!sections.has(required)) {
       fail(category, `缺少必备章节: ## ${required}`);
       continue;
@@ -677,17 +717,33 @@ for (const [relativePosix, featureId] of registeredDocs.entries()) {
       fail(category, "## 代码导航 至少包含一个仓库内 Markdown 链接");
     }
   }
+
+  if (isReadme && subdocPaths.length > 0) {
+    const subdocSection = sections.get("子文档");
+    if (subdocSection) {
+      if (!hasMarkdownTable(subdocSection)) {
+        fail(category, "## 子文档 必须包含 Markdown 表格");
+      }
+      for (const subdocPath of subdocPaths) {
+        const base = path.posix.basename(subdocPath);
+        const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const linkPattern = new RegExp(`\\]\\((?:\\.\\/)?${escaped}(?:#[^)]*)?\\)`);
+        if (!linkPattern.test(subdocSection)) {
+          fail(category, `## 子文档 缺少对子文档的链接: ${subdocPath}`);
+        }
+      }
+    }
+  }
 }
 
-// 重复标题只给警告（例如同一文档有两个“业务规则”子分组会被误判，提醒人工确认）
+// 重复标题只给警告（例如同一文档有两个同名二级标题，提醒人工确认）
 for (const [relativePosix] of registeredDocs.entries()) {
-  if (readmeByFeature.get(registeredDocs.get(relativePosix)) !== relativePosix) continue;
   const abs = path.join(root, ...relativePosix.split("/"));
   const content = fs.readFileSync(abs, "utf8");
-  for (const required of REQUIRED_SECTIONS) {
-    const occurrences = [...content.matchAll(new RegExp(`^##[ \\t]+${required.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t]*$`, "gm"))].length;
+  for (const sectionName of ALL_KNOWN_SECTIONS) {
+    const occurrences = [...content.matchAll(new RegExp(`^##[ \\t]+${sectionName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[ \\t]*$`, "gm"))].length;
     if (occurrences > 1) {
-      warn(`doc:${relativePosix}`, `章节重复出现 ${occurrences} 次: ## ${required}`);
+      warn(`doc:${relativePosix}`, `章节重复出现 ${occurrences} 次: ## ${sectionName}`);
     }
   }
 }
